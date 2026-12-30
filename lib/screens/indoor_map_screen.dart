@@ -16,6 +16,7 @@ import '../utils/room_index.dart';
 import '../utils/map_room_catalog.dart';
 import '../theme/app_theme.dart';
 import 'map_data.dart';
+import 'map_paths.dart';
 import 'map_style.dart';
 
 // ───────────────────────── Модели ─────────────────────────
@@ -64,7 +65,8 @@ class RoomInfo {
   final String title;
   final String description;
   final String department;
-  RoomInfo({required this.title, this.description = '', this.department = ''});
+  final bool closed;
+  RoomInfo({required this.title, this.closed = false, this.description = '', this.department = ''});
 }
 
 class Suggestion {
@@ -267,6 +269,8 @@ class IndoorMapScreen extends StatefulWidget {
   final String buildingName;
   final List<int> floors;
   final String? initialRoom;
+  final int? initialFloor;
+  final bool fromMark;
 
   final VoidCallback? onBack;
   final void Function(MapBuilding)? onBuildingSelected;
@@ -277,6 +281,8 @@ class IndoorMapScreen extends StatefulWidget {
     this.buildingName = 'Учебный корпус СВФУ',
     this.floors = const [1, 2, 3, 4, 5, 6, 7],
     this.initialRoom,
+    this.initialFloor,
+    this.fromMark = false,
     this.onBack,
     this.onBuildingSelected,
   });
@@ -315,7 +321,22 @@ class IndoorMapScreen extends StatefulWidget {
       ),
     );
     if (pick == null || !context.mounted) return;
-    Navigator.push(context, MaterialPageRoute(builder: (_) => IndoorMapScreen(buildingId: pick!.id, buildingName: pick!.name, floors: pick!.floors, initialRoom: room)));
+    final chosen = pick;
+    final catalog = await MapRoomCatalog.load(chosen.id,chosen.floors);
+    if (!context.mounted) return;
+    final matches = catalog.entries.where((r)=>mapRoomKey(r.number)==mapRoomKey(room)).toList();
+    int? floor;
+    if (matches.length > 1) {
+      floor = await showModalBottomSheet<int>(context:context,builder:(ctx)=>SafeArea(
+        child:ListView(shrinkWrap:true,children:[
+          for (final r in matches) ListTile(title:Text('${r.number} · ${r.floor} этаж'),
+            subtitle:Text(r.displayTitle),onTap:()=>Navigator.pop(ctx,r.floor)),
+        ])));
+      if (floor == null || !context.mounted) return;
+    }
+    Navigator.push(context, MaterialPageRoute(builder: (_) => IndoorMapScreen(
+      buildingId:chosen.id,buildingName:chosen.name,floors:chosen.floors,
+      initialRoom:room,initialFloor:floor)));
   }
 
   @override
@@ -345,6 +366,11 @@ class _IndoorMapScreenState extends State<IndoorMapScreen> {
   RoomInfo? _info;
   List<Offset>? _route;
   String? _routeStart;
+  int _startFloor = 0;
+  bool _stepFree = false;
+  int _step = 0;
+  String _destination = '';
+  List<({int floor,List<Offset> line,String hint})> _steps = [];
   Size _viewport = Size.zero;
   double _fitScale = 0.5;
   bool _loading = true;
@@ -357,7 +383,7 @@ class _IndoorMapScreenState extends State<IndoorMapScreen> {
   @override
   void initState() {
     super.initState();
-    _floor = widget.floors.first;
+    _floor = widget.initialFloor ?? widget.floors.first;
     _requestedFloor = _floor;
     _catalogFuture = MapRoomCatalog.load(widget.buildingId, widget.floors);
     _catalogFuture.then((catalog) {
@@ -373,7 +399,12 @@ class _IndoorMapScreenState extends State<IndoorMapScreen> {
     await _setFloor(_floor, cancelSearch: false);
     if (mounted && _searchGeneration == searchGeneration &&
         _floorGeneration == floorGeneration && widget.initialRoom != null) {
-      await _findRoom(widget.initialRoom!);
+      await _findRoom(widget.initialRoom!,floor:widget.initialFloor);
+      if (mounted && widget.fromMark && _selected?.number == widget.initialRoom &&
+          _floor == widget.initialFloor && _searchGeneration == searchGeneration + 1) {
+        _startRoute(_selected!);
+        _toast('Старт у метки ${widget.initialRoom} · $_floor этаж');
+      }
     }
   }
 
@@ -420,7 +451,7 @@ class _IndoorMapScreenState extends State<IndoorMapScreen> {
     return _graphs[f] = await NavGraph.load(_navAsset(f));
   }
 
-  Future<void> _setFloor(int f, {bool cancelSearch = true}) async {
+  Future<void> _setFloor(int f, {bool cancelSearch = true, bool navigating = false}) async {
     if (!mounted || !widget.floors.contains(f)) return;
     if (cancelSearch) ++_searchGeneration;
     ++_selectionGeneration;
@@ -432,7 +463,7 @@ class _IndoorMapScreenState extends State<IndoorMapScreen> {
       _selected = null;
       _info = null;
       _route = null;
-      _routeStart = null;
+      if (!navigating) _steps = [];
       _routeOrigin = null;
     });
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -496,7 +527,7 @@ class _IndoorMapScreenState extends State<IndoorMapScreen> {
     ++_searchGeneration;
     _searchFocus.unfocus();
     if (room != null && _routeStart != null) {
-      if (room.number != _routeStart) {
+      if (room.number != _routeStart || _startFloor != _floor) {
         await _buildRoute(_routeStart!, room.number);
       }
       return;
@@ -523,6 +554,7 @@ class _IndoorMapScreenState extends State<IndoorMapScreen> {
       _selected = r;
       _info = r == null ? null : _roomInfo[key] ?? _localInfo(r);
       if (!keepRoute) {
+        _steps = [];
         _route = null;
         _routeOrigin = null;
       }
@@ -535,21 +567,33 @@ class _IndoorMapScreenState extends State<IndoorMapScreen> {
     if (!mounted || generation != _floorGeneration ||
         request != _selectionGeneration || _selected != r) return;
     final local = _localInfo(r);
-    if (_roomInfo.containsKey(key)) return;
+    if (_roomInfo.containsKey(key)) {
+      if (keepRoute && _roomInfo[key]!.closed) {
+        _clearRoute();
+        _toast('Помещение временно закрыто');
+      }
+      return;
+    }
     setState(() => _info = local);
     try {
-      final d = await FirebaseFirestore.instance.collection('buildings')
-          .doc(widget.buildingId).collection('rooms').doc(r.number).get();
+      final docs = mapDocs(widget.buildingId);
+      final scoped = await docs.doc(roomDoc(_floor,r.number)).get();
+      final d = scoped.exists ? scoped : await docs.doc(r.number).get();
       if (!mounted || generation != _floorGeneration ||
           request != _selectionGeneration || _selected != r) return;
       final m = d.data();
       final info = RoomInfo(
+        closed: m?['closed'] == true,
         title: (m?['title'] ?? local.title).toString(),
         description: (m?['description'] ?? local.description).toString(),
         department: (m?['department'] ?? local.department).toString(),
       );
       _roomInfo[key] = info;
       setState(() => _info = info);
+      if (info.closed && keepRoute) {
+        _clearRoute();
+        _toast('Помещение временно закрыто');
+      }
     } catch (_) {
       // Preserve bundled metadata if Firestore is unavailable.
     }
@@ -557,6 +601,7 @@ class _IndoorMapScreenState extends State<IndoorMapScreen> {
 
   Future<void> _findRoom(String raw, {int? floor}) async {
     final request = ++_searchGeneration;
+    ++_routeGeneration;
     final catalog = await _catalogFuture;
     if (!mounted || request != _searchGeneration) return;
     final exact = catalog.find(raw, floor: floor ?? _floor) ??
@@ -576,8 +621,9 @@ class _IndoorMapScreenState extends State<IndoorMapScreen> {
       if (!mounted || request != _searchGeneration) return;
       final room = plan?.byNumber(number);
       if (room == null) continue;
-      if (_routeStart != null && f != _floor) {
-        _toast('Пока доступны маршруты только в пределах одного этажа');
+      if (_routeStart != null && (f != _startFloor || _stepFree)) {
+        _searchFocus.unfocus();
+        await _guidedRoute(_routeStart!,room.number,f);
         return;
       }
       if (f != _floor || _loading) {
@@ -592,13 +638,78 @@ class _IndoorMapScreenState extends State<IndoorMapScreen> {
         return;
       }
       _centerOn(room.center);
-      await _select(room);
+      _select(room);
       return;
     }
     if (mounted && request == _searchGeneration) _toast('Кабинет $number не найден');
   }
 
+  Future<void> _guidedRoute(String from, String to, int destination) async {
+    final token = ++_routeGeneration;
+    final start = (_startFloor,from);
+    final end = (destination,to);
+    final accessible = _stepFree;
+    try {
+      final docs = mapDocs(widget.buildingId);
+      final settings = await docs.doc('_paths').get(const GetOptions(source: Source.server))
+          .timeout(const Duration(seconds: 8));
+      if (!mounted || token != _routeGeneration) return;
+      final links = MapLink.decode(settings.data()?['links']);
+      final target = await docs.doc(roomDoc(destination,to)).get(
+          const GetOptions(source:Source.server)).timeout(const Duration(seconds:8));
+      if (!mounted || token != _routeGeneration) return;
+      if (target.data()?['closed'] == true) return _toast('Помещение временно закрыто');
+      final graphs = <int,NavGraph>{};
+      for (final floor in widget.floors) {
+        final graph = await _getGraph(floor);
+        if (!mounted || token != _routeGeneration) return;
+        if (graph != null) graphs[floor] = graph;
+      }
+      final legs = campusPath(graphs,links,start,end,stepFree:accessible);
+      if (legs == null) {
+        return _toast(accessible ? 'Нет подтверждённого пути без ступеней' :
+            'Для этих этажей пока нет подтверждённого перехода');
+      }
+      final steps = <({int floor,List<Offset> line,String hint})>[];
+      var points = <Offset>[];
+      for (final leg in legs) {
+        if (leg.from.$1 == leg.to.$1) {
+          points.addAll(leg.line);
+        } else {
+          final p = graphs[leg.from.$1]!.nodes[leg.from.$2]!;
+          steps.add((floor:leg.from.$1,line:[...points,p,p],hint:leg.instruction));
+          points = [graphs[leg.to.$1]!.nodes[leg.to.$2]!];
+        }
+      }
+      final tip = graphs[destination]!.nodes[to]!;
+      steps.add((floor:destination,line:[...points,tip,tip],hint:'Назначение · $to'));
+      _steps = steps;
+      _destination = to;
+      _routeStart = null;
+      await _showStep(0);
+    } catch (_) {
+      if (mounted && token == _routeGeneration) _toast('Не удалось проверить переходы. Проверьте соединение');
+    }
+  }
+
+  Future<void> _showStep(int index) async {
+    final steps = _steps;
+    if (index < 0 || index >= steps.length) return;
+    final step = steps[index];
+    _step = index;
+    await _setFloor(step.floor, navigating:true);
+    if (!mounted || _steps != steps || _step != index || _plan == null) return;
+    _applyRoute(step.line,step.hint);
+    if (index == steps.length-1) {
+      await _select(_plan!.byNumber(_destination),keepRoute:true);
+    }
+  }
+
   Future<void> _buildRoute(String from, String to) async {
+    if (_floor != _startFloor || _stepFree) {
+      await _guidedRoute(from,to,_floor);
+      return;
+    }
     final floor = _floor;
     final generation = _floorGeneration;
     final request = ++_routeGeneration;
@@ -629,6 +740,7 @@ class _IndoorMapScreenState extends State<IndoorMapScreen> {
     if (g == null) return _toast('Для этого этажа ещё нет графа маршрутов');
     final path = g.routeFromNearestStairs(r.number);
     if (path == null) return _toast('Для кабинета ${r.number} маршрут пока недоступен');
+    _steps = [];
     _applyRoute([...path, r.center], 'Ближайшая лестница / выход');
   }
 
@@ -652,6 +764,7 @@ class _IndoorMapScreenState extends State<IndoorMapScreen> {
   void _clearRoute() {
     ++_routeGeneration;
     setState(() {
+      _steps = [];
       _routeStart = null;
       _routeOrigin = null;
       _route = null;
@@ -662,6 +775,8 @@ class _IndoorMapScreenState extends State<IndoorMapScreen> {
     ++_selectionGeneration;
     ++_routeGeneration;
     setState(() {
+      _steps = [];
+      _startFloor = _floor;
       _routeStart = room.number;
       _route = null;
       _routeOrigin = null;
@@ -1030,7 +1145,7 @@ class _IndoorMapScreenState extends State<IndoorMapScreen> {
                         // Repaint vector overlays only when the scale bucket changes.
                         final bucket = (scale * 32).round().clamp(1, 256) / 32;
                         final activeRoom = _selected ??
-                            (_routeStart == null ? null : plan.byNumber(_routeStart!));
+                            (_routeStart == null || _startFloor != _floor ? null : plan.byNumber(_routeStart!));
                         return Stack(children: [
                           CustomPaint(size: plan.size,
                               painter: _HighlightPainter(activeRoom?.path, bucket)),
@@ -1222,7 +1337,8 @@ class _IndoorMapScreenState extends State<IndoorMapScreen> {
   Widget _buildRouteStatus() {
     final selected = _selected;
     final message = _routeStart != null
-        ? 'Из $_routeStart · выберите кабинет на этом этаже'
+        ? 'Из $_routeStart · $_startFloor эт. · ${_stepFree ? "без ступеней" : "выберите цель"}'
+        : _steps.isNotEmpty ? '${_step+1}/${_steps.length} · ${_steps[_step].hint}'
         : '${_routeOrigin ?? 'Маршрут'} → ${selected?.number ?? ''}';
     return Padding(
       padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
@@ -1233,10 +1349,18 @@ class _IndoorMapScreenState extends State<IndoorMapScreen> {
         child: Padding(
           padding: const EdgeInsets.only(left: 12),
           child: Row(children: [
-            const Icon(Icons.route_outlined, color: MapStyle.signal),
+            if (_routeStart != null)
+              IconButton(tooltip: _stepFree ? 'Без ступеней включено' : 'Искать без ступеней',
+                icon: Icon(Icons.accessible, color:_stepFree ? MapStyle.signal : _muted),
+                onPressed:()=>setState(() { ++_routeGeneration; _stepFree = !_stepFree; }))
+            else if (_step > 0 && _steps.isNotEmpty)
+              IconButton(tooltip:'Назад по маршруту',icon:const Icon(Icons.chevron_left),onPressed:()=>_showStep(_step-1))
+            else const Icon(Icons.route_outlined, color: MapStyle.signal),
             const SizedBox(width: 8),
             Expanded(child: Text(message, maxLines: 2, overflow: TextOverflow.ellipsis,
                 style: TextStyle(color: _ink, fontWeight: FontWeight.w600, fontSize: 13))),
+            if (_step+1 < _steps.length)
+              IconButton(tooltip:'Следующий этаж',icon:const Icon(Icons.chevron_right),onPressed:()=>_showStep(_step+1)),
             IconButton(tooltip: 'Сбросить маршрут', icon: const Icon(Icons.close), onPressed: _clearRoute),
           ]),
         ),
@@ -1301,6 +1425,8 @@ class _IndoorMapScreenState extends State<IndoorMapScreen> {
                 IconButton(tooltip: 'Закрыть карточку', icon: Icon(Icons.close, color: hintColor), onPressed: () => _select(null)),
               ],
             ),
+            if (_info?.closed == true)
+              Text('Временно закрыто',style:TextStyle(color:Theme.of(context).colorScheme.error)),
             if ((_info?.department ?? '').isNotEmpty) ...[
               const SizedBox(height: 10),
               Text(_info!.department, style: TextStyle(fontSize: 15, color: subtitleColor)),
@@ -1313,7 +1439,7 @@ class _IndoorMapScreenState extends State<IndoorMapScreen> {
             Padding(
               padding: const EdgeInsets.only(right: 8),
               child: Row(children: [
-                Expanded(child: FilledButton(style: FilledButton.styleFrom(backgroundColor: MapStyle.signal, minimumSize: const Size.fromHeight(48), shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14))), onPressed: _routeFromStairs, child: const Text('Как дойти', style: TextStyle(color: Colors.white)))),
+                Expanded(child: FilledButton(style: FilledButton.styleFrom(backgroundColor: MapStyle.signal, minimumSize: const Size.fromHeight(48), shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14))), onPressed: _info?.closed == true ? null : _routeFromStairs, child: const Text('Как дойти', style: TextStyle(color: Colors.white)))),
                 const SizedBox(width: 10),
                 Expanded(child: OutlinedButton(style: OutlinedButton.styleFrom(foregroundColor: titleColor, minimumSize: const Size.fromHeight(48), side: const BorderSide(color: MapStyle.lake, width: 1.5), shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14))), onPressed: () => _startRoute(r), child: const Text('Отсюда'))),
               ]),

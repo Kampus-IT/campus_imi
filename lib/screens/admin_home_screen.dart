@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import '../theme/app_theme.dart';
 import 'admin_schedule_screen.dart';
+import 'admin_map_screen.dart';
 import 'admin_events_screen.dart';
 import 'admin_users_screen.dart';
 import 'add_news_screen.dart';
@@ -20,6 +21,7 @@ class AdminHomeScreen extends StatelessWidget {
   const AdminHomeScreen({super.key});
 
   static const List<_AdminCardItem> _cards = [
+    _AdminCardItem(icon: Icons.map, label: 'Карта кампуса', subtitle: 'Помещения и переходы', color: Colors.indigo),
     _AdminCardItem(icon: Icons.calendar_month, label: 'Расписание', subtitle: 'Управление занятиями', color: Color(0xFF3D6FA3)),
     _AdminCardItem(icon: Icons.group_add, label: 'Группы', subtitle: 'Список всех групп', color: Color(0xFF7E3FBF)),
     _AdminCardItem(icon: Icons.vpn_key_outlined, label: 'Коды групп', subtitle: 'Генерация секретных кодов', color: Colors.amber), // ✅ НОВАЯ КНОПКА КОДОВ
@@ -67,6 +69,7 @@ class AdminHomeScreen extends StatelessWidget {
   void _handleTap(BuildContext context, String label) {
     Widget? screen;
     switch (label) {
+      case 'Карта кампуса': screen = const AdminMapScreen(); break;
       case 'Расписание': screen = const AdminScheduleScreen(); break;
       case 'Группы': screen = const AdminGroupsScreen(); break;
       case 'Коды групп': _runGroupCodesMigration(context); return; // ✅ Запуск генерации кодов

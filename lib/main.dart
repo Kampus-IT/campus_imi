@@ -1,5 +1,7 @@
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'screens/map_paths.dart';
+import 'screens/indoor_map_screen.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:firebase_core/firebase_core.dart';
@@ -226,6 +228,22 @@ class _AppEntry extends StatefulWidget {
 
 class _AppEntryState extends State<_AppEntry> {
   bool? _onboardingDone;
+  static bool _handledMark = false;
+
+  Future<void> _openMark() async {
+    if (_handledMark || !Uri.base.queryParameters.containsKey('map')) return;
+    final mark = await MapMark.parse(Uri.base);
+    if (!mounted || _handledMark) return;
+    _handledMark = true;
+    if (mark == null) {
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content:Text('Метка карты не найдена')));
+      return;
+    }
+    await Navigator.push(context,MaterialPageRoute(builder:(_) => IndoorMapScreen(
+      buildingId: mark.building.id, buildingName: mark.building.name,
+      floors: mark.building.floors, initialRoom: mark.room, initialFloor: mark.floor,
+      fromMark: true)));
+  }
 
   @override
   void initState() {
@@ -246,6 +264,9 @@ class _AppEntryState extends State<_AppEntry> {
     }
     if (_onboardingDone == false) {
       return OnboardingScreen(onCompleted: () { setState(() { _onboardingDone = true; }); });
+    }
+    if (!_handledMark && Uri.base.queryParameters.containsKey('map')) {
+      WidgetsBinding.instance.addPostFrameCallback((_) { if (mounted) _openMark(); });
     }
     return const StudentHomeScreen();
   }

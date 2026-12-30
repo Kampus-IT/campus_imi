@@ -41,7 +41,7 @@ class RoomIndex {
     final out = <MapBuilding>[];
     for (final id in byNumber[number.toLowerCase()] ?? const <String>[]) {
       final b = mapBuildingById(id);
-      if (b != null && (group == null || b.group == group)) out.add(b);
+      if (b != null && (group == null || b.group == group || b.id == group)) out.add(b);
     }
     return out;
   }
