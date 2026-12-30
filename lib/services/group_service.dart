@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'dart:io';
 
 import 'package:cloud_firestore/cloud_firestore.dart';
@@ -91,7 +92,6 @@ class GroupRepo {
     final uploaded = <FileInfo>[];
 
     for (final f in files) {
-      if (f.path == null) continue;
       if (f.size > 50 * 1024 * 1024) throw Exception('Файл "${f.name}" больше 50 МБ');
 
       final safeName = _sanitizeFileName(f.name);
@@ -99,7 +99,9 @@ class GroupRepo {
       print('Uploading file to Supabase: $uniqueFileName');
 
       try {
-        final fileBytes = await File(f.path!).readAsBytes();
+        final fileBytes = f.bytes ??
+            (!kIsWeb && f.path != null ? await File(f.path!).readAsBytes() : null);
+        if (fileBytes == null) throw StateError('Не удалось прочитать файл');
         await _supabase.storage.from('materials').uploadBinary(uniqueFileName, fileBytes);
         final publicUrl = _supabase.storage.from('materials').getPublicUrl(uniqueFileName);
         uploaded.add(FileInfo(name: f.name, url: publicUrl, size: f.size));

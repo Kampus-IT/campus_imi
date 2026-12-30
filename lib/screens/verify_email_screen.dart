@@ -20,6 +20,7 @@ class VerifyEmailScreen extends StatefulWidget {
 
 class _VerifyEmailScreenState extends State<VerifyEmailScreen> {
   bool _checking = false;
+  bool _requestInFlight = false;
   int _cooldown = 0;
   Timer? _cooldownTimer;
   Timer? _pollTimer;
@@ -50,7 +51,8 @@ class _VerifyEmailScreenState extends State<VerifyEmailScreen> {
   }
 
   Future<void> _check({bool silent = false}) async {
-    if (_checking) return;
+    if (_requestInFlight || !mounted) return;
+    _requestInFlight = true;
     if (!silent && mounted) setState(() => _checking = true);
     try {
       await FirebaseAuth.instance.currentUser?.reload();
@@ -59,13 +61,14 @@ class _VerifyEmailScreenState extends State<VerifyEmailScreen> {
         // Обновляем токен: правила базы смотрят на email_verified в нём.
         await user.getIdToken(true);
         _pollTimer?.cancel();
-        widget.onVerified();
+        if (mounted) widget.onVerified();
         return;
       }
       if (!silent) _snack('Email ещё не подтверждён. Откройте ссылку из письма.');
     } catch (_) {
       if (!silent) _snack('Не удалось проверить. Проверьте подключение.', error: true);
     } finally {
+      _requestInFlight = false;
       if (!silent && mounted) setState(() => _checking = false);
     }
   }

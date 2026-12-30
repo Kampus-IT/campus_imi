@@ -47,6 +47,7 @@ class _StudentHomeScreenState extends State<StudentHomeScreen> {
   List<Lesson> _lessons = [];
   List<DateTime> _oddWeeks = [];
   String _subscribedGroup = '';
+  int _lessonsGeneration = 0;
   bool _lastNotificationsEnabled =
       SettingsService.instance.notificationsEnabled;
 
@@ -111,10 +112,11 @@ class _StudentHomeScreenState extends State<StudentHomeScreen> {
 
   void _subscribeLessons(String group) {
     _subscribedGroup = group;
+    ++_lessonsGeneration;
     _lessonsSub?.cancel();
     _lessonsSub = null;
+    setState(() => _lessons = []);
     if (group.isEmpty) {
-      setState(() => _lessons = []);
       _rescheduleReminders();
       return;
     }
@@ -123,10 +125,13 @@ class _StudentHomeScreenState extends State<StudentHomeScreen> {
         .where('group', isEqualTo: group)
         .snapshots()
         .listen((snap) async {
+      if (!mounted || _subscribedGroup != group) return;
+      final generation = ++_lessonsGeneration;
       final lessons =
       snap.docs.map((d) => Lesson.fromMap(d.id, d.data())).toList();
       final odd = await ScheduleService.loadOddWeeks();
-      if (!mounted) return;
+      if (!mounted || generation != _lessonsGeneration ||
+          _subscribedGroup != group) return;
       setState(() {
         _lessons = lessons;
         _oddWeeks = odd;
@@ -181,6 +186,7 @@ class _StudentHomeScreenState extends State<StudentHomeScreen> {
   }
 
   void _selectTab(int i) {
+    if (i == _index) return;
     setState(() {
       _index = i;
       _visited.add(i);
@@ -206,7 +212,13 @@ class _StudentHomeScreenState extends State<StudentHomeScreen> {
           child: Scaffold(
             body: IndexedStack(
               index: _index,
-              children: List.generate(5, _buildTab),
+              children: List.generate(5, (i) => TickerMode(
+                enabled: i == _index,
+                child: ExcludeFocus(
+                  excluding: i != _index,
+                  child: _buildTab(i),
+                ),
+              )),
             ),
             bottomNavigationBar: NavigationBar(
               selectedIndex: _index,
@@ -491,7 +503,7 @@ class _NowNextBlockState extends State<_NowNextBlock> {
   void initState() {
     super.initState();
     _ticker = Timer.periodic(const Duration(seconds: 30), (_) {
-      if (mounted) setState(() {});
+      if (mounted && TickerMode.of(context)) setState(() {});
     });
   }
 

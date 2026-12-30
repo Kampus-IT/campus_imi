@@ -36,6 +36,14 @@ class _ScheduleScreenState extends State<ScheduleScreen>
 
   List<Lesson>? _cachedLessons;
   bool _isRefreshing = false;
+  int _loadGeneration = 0;
+  Stream<DocumentSnapshot<Map<String, dynamic>>>? _userStream;
+
+  void _setUserStream() {
+    final uid = FirebaseAuth.instance.currentUser?.uid;
+    _userStream = uid == null ? null :
+        FirebaseFirestore.instance.collection('users').doc(uid).snapshots();
+  }
 
   @override
   bool get wantKeepAlive => true;
@@ -43,10 +51,11 @@ class _ScheduleScreenState extends State<ScheduleScreen>
   @override
   void initState() {
     super.initState();
+    _setUserStream();
     _pickInitialDay();
     _initialize();
     _ticker = Timer.periodic(const Duration(minutes: 1), (_) {
-      if (mounted) setState(() {});
+      if (mounted && TickerMode.of(context)) setState(() {});
     });
   }
 
@@ -68,6 +77,7 @@ class _ScheduleScreenState extends State<ScheduleScreen>
   }
 
   Future<void> _initialize() async {
+    if (mounted) setState(() { _loadFailed = false; _loading = true; });
     try {
       await initializeDateFormatting('ru_RU', null);
       final odd = await ScheduleService.loadOddWeeks();
@@ -89,20 +99,25 @@ class _ScheduleScreenState extends State<ScheduleScreen>
   /// Загрузка расписания для конкретной группы.
   /// Сначала кэш (мгновенно, 0 чтений), затем — Firestore, если кэш устарел.
   Future<void> _loadLessons(String group, {bool forceRefresh = false}) async {
+    final generation = ++_loadGeneration;
+    bool active() => mounted && generation == _loadGeneration && group == _userGroup;
     // 1. Кэш (только для этой группы!)
     final cached = await CacheService.loadLessons(group);
-    if (cached.isNotEmpty && mounted) {
+    if (!active()) return;
+    if (cached.isNotEmpty) {
       setState(() => _cachedLessons = cached);
     }
 
     // 2. Если кэш свежий и не просили forceRefresh — не идём в сеть
     final isFresh = await CacheService.isLessonsFresh(group);
+    if (!active()) return;
     if (isFresh && cached.isNotEmpty && !forceRefresh) {
+      setState(() => _isRefreshing = false);
       return;
     }
 
     // 3. Обновляем из Firestore
-    if (mounted) setState(() => _isRefreshing = true);
+    setState(() => _isRefreshing = true);
     try {
       final snap = await FirebaseFirestore.instance
           .collection('lessons')
@@ -111,25 +126,29 @@ class _ScheduleScreenState extends State<ScheduleScreen>
       final lessons =
       snap.docs.map((d) => Lesson.fromMap(d.id, d.data())).toList();
 
+      if (!active()) return;
+      setState(() => _cachedLessons = lessons);
       await CacheService.saveLessons(group, lessons);
-
-      if (mounted) setState(() => _cachedLessons = lessons);
     } catch (e) {
       debugPrint('Ошибка загрузки пар: $e');
-      if (mounted) {
+      if (active()) {
+        _cachedLessons ??= [];
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(content: Text('Не удалось обновить расписание')),
         );
       }
     } finally {
-      if (mounted) setState(() => _isRefreshing = false);
+      if (active()) setState(() => _isRefreshing = false);
     }
   }
 
   Future<void> _onRefresh() async {
     if (_userGroup.isEmpty) return;
-    await CacheService.invalidateLessons(_userGroup);
-    await _loadLessons(_userGroup, forceRefresh: true);
+    final group = _userGroup;
+    await CacheService.invalidateLessons(group);
+    if (!mounted || _userGroup != group) return;
+    await _loadLessons(group, forceRefresh: true);
+    if (!mounted || _userGroup != group) return;
     try {
       await ScheduleService.rescheduleReminders(
         _cachedLessons ?? [],
@@ -232,13 +251,10 @@ class _ScheduleScreenState extends State<ScheduleScreen>
     }
 
     return StreamBuilder<DocumentSnapshot<Map<String, dynamic>>>(
-      stream: FirebaseFirestore.instance
-          .collection('users')
-          .doc(user.uid)
-          .snapshots(),
+      stream: _userStream,
       builder: (context, userSnapshot) {
         if (userSnapshot.hasError) {
-          return AppErrorState(onRetry: () => setState(() {}));
+          return AppErrorState(onRetry: () => setState(_setUserStream));
         }
         if (!userSnapshot.hasData) {
           return const Center(child: CircularProgressIndicator());
@@ -252,6 +268,18 @@ class _ScheduleScreenState extends State<ScheduleScreen>
             : (subgroupRaw is num ? subgroupRaw.toInt() : null);
 
         if (group.isEmpty) {
+          if (_userGroup.isNotEmpty) {
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              if (!mounted || _userGroup.isEmpty) return;
+              ++_loadGeneration;
+              setState(() {
+                _userGroup = '';
+                _userSubgroup = null;
+                _cachedLessons = null;
+                _isRefreshing = false;
+              });
+            });
+          }
           return const AppEmptyState(
             icon: Icons.groups_outlined,
             title: 'Группа не указана',
@@ -261,17 +289,18 @@ class _ScheduleScreenState extends State<ScheduleScreen>
 
         if (group != _userGroup || subgroup != _userSubgroup) {
           WidgetsBinding.instance.addPostFrameCallback((_) {
-            if (!mounted) return;
+            if (!mounted || (group == _userGroup && subgroup == _userSubgroup)) return;
+            final groupChanged = group != _userGroup;
             setState(() {
               _userGroup = group;
               _userSubgroup = subgroup;
-              _cachedLessons = null;
+              if (groupChanged) _cachedLessons = null;
             });
-            _loadLessons(group);
+            if (groupChanged || _cachedLessons == null) _loadLessons(group);
           });
         }
 
-        if (_cachedLessons == null) {
+        if (_cachedLessons == null || group != _userGroup) {
           return const Center(child: CircularProgressIndicator());
         }
 

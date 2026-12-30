@@ -1,3 +1,5 @@
+import 'package:flutter/foundation.dart' show kIsWeb;
+import 'dart:typed_data';
 // lib/services/excel_export_service.dart
 import 'dart:io';
 import 'package:excel/excel.dart';
@@ -8,8 +10,8 @@ import 'cache_service.dart';
 
 class ExcelExportService {
   /// Экспорт списка пользователей в Excel.
-  /// Возвращает путь к файлу для шаринга.
-  static Future<String> exportUsers({
+  /// Возвращает XFile: байты в браузере, локальный файл на мобильных.
+  static Future<XFile> exportUsers({
     required bool includeName,
     required bool includeGroup,
     required bool includePhone,
@@ -129,23 +131,21 @@ class ExcelExportService {
       sheet.setColumnWidth(i, 25);
     }
 
-    // Сохраняем файл
-    final directory = await getApplicationDocumentsDirectory();
-    final fileName =
-        'students_export_${DateTime.now().millisecondsSinceEpoch}.xlsx';
-    final filePath = '${directory.path}/$fileName';
-    final file = File(filePath);
+    final fileName = 'students_export_${DateTime.now().millisecondsSinceEpoch}.xlsx';
     final bytes = excel.save();
-    if (bytes != null) {
-      await file.writeAsBytes(bytes);
+    if (bytes == null) throw StateError('Не удалось сформировать Excel');
+    if (kIsWeb) {
+      return XFile.fromData(Uint8List.fromList(bytes), name: fileName,
+          mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
     }
-
-    return filePath;
+    final directory = await getApplicationDocumentsDirectory();
+    final file = File('${directory.path}/$fileName');
+    await file.writeAsBytes(bytes);
+    return XFile(file.path, name: fileName);
   }
 
-  /// Поделиться файлом через системное окно
-  static Future<void> shareFile(String filePath) async {
-    final file = XFile(filePath);
-    await Share.shareXFiles([file], text: 'Экспорт студентов СВФУ Кампус');
+  static Future<void> shareFile(XFile file) async {
+    await Share.shareXFiles([file], text: 'Экспорт студентов СВФУ Кампус',
+        fileNameOverrides: [file.name]);
   }
 }

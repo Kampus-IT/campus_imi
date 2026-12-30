@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'dart:async';
 
 import 'package:file_picker/file_picker.dart';
@@ -778,8 +779,8 @@ class _MaterialFormState extends State<MaterialForm> {
   }
 
   Future<void> _pickFiles() async {
-    final r = await FilePicker.platform.pickFiles(allowMultiple: true);
-    if (r != null) setState(() => _files = r.files);
+    final r = await FilePicker.platform.pickFiles(allowMultiple: true, withData: kIsWeb);
+    if (r != null && mounted) setState(() => _files = r.files);
   }
 
   Future<void> _save() async {

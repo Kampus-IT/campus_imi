@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:timezone/data/latest_all.dart' as tz;
 import 'package:timezone/timezone.dart' as tz;
@@ -28,7 +29,19 @@ class NotificationService {
   static final FlutterLocalNotificationsPlugin _localPlugin =
   FlutterLocalNotificationsPlugin();
 
+  static Future<void>? _initialization;
+
   static Future<void> initialize() async {
+    if (kIsWeb) return;
+    try {
+      await (_initialization ??= _initializeNative());
+    } catch (_) {
+      _initialization = null;
+      rethrow;
+    }
+  }
+
+  static Future<void> _initializeNative() async {
     tz.initializeTimeZones();
     final timeZoneInfo = await FlutterTimezone.getLocalTimezone();
     tz.setLocalLocation(tz.getLocation(timeZoneInfo));
@@ -84,11 +97,15 @@ class NotificationService {
   }
 
   static Future<void> cancelAll() async {
+    if (kIsWeb) return;
+    await initialize();
     await _localPlugin.cancelAll();
     debugPrint('🔔 [NOTIF] Все локальные уведомления отменены');
   }
 
   static Future<void> scheduleLessonReminders(List<dynamic> lessons) async {
+    if (kIsWeb) return;
+    await initialize();
     if (!SettingsService.instance.notificationsEnabled) {
       debugPrint('🔔 [NOTIF] Уведомления отключены, пропускаем');
       return;
@@ -194,6 +211,8 @@ class NotificationService {
   /// пару каждую неделю. Для iOS ограничивает число уведомлений (лимит 64).
   static Future<void> scheduleLessonReminderList(
       List<LessonReminder> reminders) async {
+    if (kIsWeb) return;
+    await initialize();
     await _localPlugin.cancelAll();
     if (!SettingsService.instance.notificationsEnabled) return;
     if (reminders.isEmpty) return;
@@ -250,6 +269,8 @@ class NotificationService {
   }
 
   static Future<void> testNotification() async {
+    if (kIsWeb) return;
+    await initialize();
     final now = tz.TZDateTime.now(tz.local);
     await _localPlugin.zonedSchedule(
       999,

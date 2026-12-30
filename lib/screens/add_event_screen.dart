@@ -4,7 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:image_picker/image_picker.dart';
-import 'dart:io';
+import 'dart:typed_data';
 import 'dart:convert';
 import '../theme/app_theme.dart';
 import '../models/event_model.dart';
@@ -41,7 +41,7 @@ class _AddEventScreenState extends State<AddEventScreen> {
   String? _userDeptId;
 
   String _imageMode = 'url';
-  File? _selectedImage;
+  Uint8List? _selectedImage;
   String? _imageBase64;
 
   @override
@@ -87,8 +87,9 @@ class _AddEventScreenState extends State<AddEventScreen> {
         if (mounted) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('❌ Фото слишком большое (макс. ~700 КБ)'), backgroundColor: Colors.red));
         return;
       }
+      if (!mounted) return;
       setState(() {
-        _selectedImage = File(image.path);
+        _selectedImage = bytes;
         _imageBase64 = base64Encode(bytes);
       });
     } catch (e) {
@@ -303,7 +304,7 @@ class _AddEventScreenState extends State<AddEventScreen> {
                     height: 180,
                     decoration: BoxDecoration(color: Theme.of(context).cardColor, borderRadius: BorderRadius.circular(12), border: Border.all(color: _selectedImage != null ? Colors.green : Theme.of(context).dividerColor, width: _selectedImage != null ? 2 : 1)),
                     child: _selectedImage != null
-                        ? ClipRRect(borderRadius: BorderRadius.circular(11), child: Image.file(_selectedImage!, width: double.infinity, height: 180, fit: BoxFit.cover))
+                        ? ClipRRect(borderRadius: BorderRadius.circular(11), child: Image.memory(_selectedImage!, width: double.infinity, height: 180, fit: BoxFit.cover))
                         : Column(
                       mainAxisAlignment: MainAxisAlignment.center,
                       children: [

@@ -104,11 +104,12 @@ class _NewsScreenState extends State<NewsScreen>
       // 4. Сливаем с кэшем
       final merged = await CacheService.loadNewsMerged(fresh);
 
-      await CacheService.saveNewsTime();
       if (mounted) setState(() => _cachedNews = merged);
+      await CacheService.saveNewsTime();
     } catch (e) {
       debugPrint('Ошибка загрузки новостей: $e');
       if (mounted) {
+        _cachedNews ??= [];
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(content: Text('Не удалось обновить новости')),
         );
@@ -349,12 +350,13 @@ class _NewsScreenState extends State<NewsScreen>
           return GestureDetector(
             onLongPress: _isAdmin ? () => _showOptionsDialog(news) : null,
             child: _NewsCard(
+              key: ValueKey(news.id),
               news: news,
               onTap: () => Navigator.push(
                 context,
                 MaterialPageRoute(
                     builder: (_) => NewsDetailScreen(news: news)),
-              ).then((_) => setState(() {})),
+              ).then((_) { if (mounted) setState(() {}); }),
             ),
           );
         },
@@ -363,10 +365,32 @@ class _NewsScreenState extends State<NewsScreen>
   }
 }
 
-class _NewsCard extends StatelessWidget {
+class _NewsCard extends StatefulWidget {
   final News news;
   final VoidCallback onTap;
-  const _NewsCard({required this.news, required this.onTap});
+  const _NewsCard({super.key, required this.news, required this.onTap});
+
+  @override
+  State<_NewsCard> createState() => _NewsCardState();
+}
+
+class _NewsCardState extends State<_NewsCard> {
+  News get news => widget.news;
+  VoidCallback get onTap => widget.onTap;
+  String? _lastImage;
+  ImageProvider? _decoded;
+
+  ImageProvider? _decode(String image) {
+    if (_lastImage != image) {
+      _lastImage = image;
+      try {
+        _decoded = MemoryImage(base64Decode(image));
+      } catch (_) {
+        _decoded = null;
+      }
+    }
+    return _decoded;
+  }
 
   Widget _placeholder() => AspectRatio(
     aspectRatio: 16 / 9,
@@ -382,14 +406,14 @@ class _NewsCard extends StatelessWidget {
   Widget _buildImageWidget() {
     final img = news.mainImage.isNotEmpty
         ? news.mainImage
-        : (news.imageUrls.isNotEmpty ? news.imageUrls.first : '');
+        : (news.imageUrls.isNotEmpty ? news.imageUrls.first : news.imageBase64);
 
     if (img.isEmpty) return _placeholder();
 
     if (img.startsWith('http')) {
       return Image.network(
         img,
-        fit: BoxFit.fitWidth,
+        fit: BoxFit.cover,
         width: double.infinity,
         cacheWidth: 800,
         errorBuilder: (_, __, ___) => _placeholder(),
@@ -400,11 +424,12 @@ class _NewsCard extends StatelessWidget {
       );
     }
     try {
-      return Image.memory(
-        base64Decode(img),
-        fit: BoxFit.fitWidth,
+      final provider = _decode(img);
+      if (provider == null) return _placeholder();
+      return Image(
+        image: ResizeImage.resizeIfNeeded(800, null, provider),
+        fit: BoxFit.cover,
         width: double.infinity,
-        cacheWidth: 800,
         errorBuilder: (_, __, ___) => _placeholder(),
       );
     } catch (_) {
@@ -443,7 +468,9 @@ class _NewsCard extends StatelessWidget {
               const BorderRadius.vertical(top: Radius.circular(12)),
               child: Stack(
                 children: [
-                  _buildImageWidget(),
+                  // Reserve the final thumbnail size before any image loads.
+                  // Buttons/cards farther down the list must not jump under a finger.
+                  AspectRatio(aspectRatio: 16 / 9, child: _buildImageWidget()),
                   if (news.imageUrls.length > 1)
                     Positioned(
                       top: 10,

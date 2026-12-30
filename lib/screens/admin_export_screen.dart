@@ -43,7 +43,7 @@ class _AdminExportScreenState extends State<AdminExportScreen> {
       if (_roleFilter == 'Админ') roleFilterList = ['admin'];
       if (_roleFilter == 'Студент') onlyStudents = true;
 
-      final filePath = await ExcelExportService.exportUsers(
+      final file = await ExcelExportService.exportUsers(
         includeName: _includeName,
         includeGroup: _includeGroup,
         includePhone: _includePhone,
@@ -53,7 +53,7 @@ class _AdminExportScreenState extends State<AdminExportScreen> {
         onlyStudents: onlyStudents,
       );
 
-      await ExcelExportService.shareFile(filePath);
+      await ExcelExportService.shareFile(file);
 
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(

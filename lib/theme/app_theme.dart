@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:google_fonts/google_fonts.dart'; // ✅ Подключаем пакет
 
 class AppTheme {
@@ -57,8 +58,20 @@ class AppTheme {
   ];
 
   // ── Тема ───────────────────────────────────────────
-  static ThemeData get theme => _buildTheme(Brightness.light);
-  static ThemeData get darkTheme => _buildTheme(Brightness.dark);
+  static final ThemeData theme = _buildTheme(Brightness.light);
+  static final ThemeData darkTheme = _buildTheme(Brightness.dark);
+
+  // Manrope is not bundled in the supplied project. Web uses the existing
+  // local Montserrat files to avoid remote font downloads and layout shifts.
+  static TextStyle _font({
+    double? fontSize, FontWeight? fontWeight, Color? color,
+    double? letterSpacing, double? height,
+  }) => kIsWeb
+      ? TextStyle(fontFamily: 'Montserrat', fontSize: fontSize,
+          fontWeight: fontWeight, color: color,
+          letterSpacing: letterSpacing, height: height)
+      : GoogleFonts.manrope(fontSize: fontSize, fontWeight: fontWeight,
+          color: color, letterSpacing: letterSpacing, height: height);
 
   static ThemeData _buildTheme(Brightness brightness) {
     final isDark = brightness == Brightness.dark;
@@ -69,9 +82,11 @@ class AppTheme {
     final div = isDark ? darkDivider : divider;
 
     // ✅ Применяем базовый шрифт Manrope (аналог SF Pro)
-    final baseTextTheme = GoogleFonts.manropeTextTheme(
-      isDark ? ThemeData.dark().textTheme : ThemeData.light().textTheme,
-    );
+    final defaultTextTheme =
+        isDark ? ThemeData.dark().textTheme : ThemeData.light().textTheme;
+    final baseTextTheme = kIsWeb
+        ? defaultTextTheme.apply(fontFamily: 'Montserrat')
+        : GoogleFonts.manropeTextTheme(defaultTextTheme);
 
     final base = ThemeData(
       useMaterial3: true,
@@ -92,7 +107,7 @@ class AppTheme {
         foregroundColor: isDark ? darkText : Colors.white,
         elevation: 0,
         centerTitle: true,
-        titleTextStyle: GoogleFonts.manrope( // ✅ Заголовок AppBar (как в iOS)
+        titleTextStyle: _font( // ✅ Заголовок AppBar (как в iOS)
           color: isDark ? darkText : Colors.white,
           fontSize: 18,
           fontWeight: FontWeight.w700,
@@ -102,38 +117,38 @@ class AppTheme {
 
       // ✅ Настраиваем типографику
       textTheme: baseTextTheme.copyWith(
-        headlineSmall: GoogleFonts.manrope(
+        headlineSmall: _font(
           fontSize: 24,
           fontWeight: FontWeight.w800,
           color: txt,
           letterSpacing: -0.8, // Плотная посадка
         ),
-        titleMedium: GoogleFonts.manrope(
+        titleMedium: _font(
           fontSize: 17,
           fontWeight: FontWeight.w700,
           color: txt,
           letterSpacing: -0.4,
         ),
-        titleSmall: GoogleFonts.manrope(
+        titleSmall: _font(
           fontSize: 15,
           fontWeight: FontWeight.w600,
           color: txt,
           letterSpacing: -0.2,
         ),
-        bodyMedium: GoogleFonts.manrope(
+        bodyMedium: _font(
           fontSize: 15,
           height: 1.45, // Идеальный интервал для чтения
           color: txt,
           fontWeight: FontWeight.w500,
           letterSpacing: -0.1,
         ),
-        bodySmall: GoogleFonts.manrope(
+        bodySmall: _font(
           fontSize: 13,
           color: muted,
           height: 1.4,
           fontWeight: FontWeight.w500,
         ),
-        labelSmall: GoogleFonts.manrope(
+        labelSmall: _font(
           fontSize: 11,
           fontWeight: FontWeight.w700,
           color: muted,
@@ -147,7 +162,7 @@ class AppTheme {
           foregroundColor: Colors.white,
           minimumSize: const Size.fromHeight(52),
           shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(radiusMd)),
-          textStyle: GoogleFonts.manrope(
+          textStyle: _font(
             fontSize: 16,
             fontWeight: FontWeight.w700,
             letterSpacing: -0.2,
@@ -161,7 +176,7 @@ class AppTheme {
           minimumSize: const Size.fromHeight(48),
           side: BorderSide(color: div, width: 1),
           shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(radiusMd)),
-          textStyle: GoogleFonts.manrope(
+          textStyle: _font(
             fontSize: 15,
             fontWeight: FontWeight.w600,
           ),
@@ -175,8 +190,8 @@ class AppTheme {
         border: OutlineInputBorder(borderRadius: BorderRadius.circular(radiusMd), borderSide: BorderSide.none),
         enabledBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(radiusMd), borderSide: BorderSide(color: div)),
         focusedBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(radiusMd), borderSide: const BorderSide(color: accent, width: 1.5)),
-        hintStyle: GoogleFonts.manrope(color: muted, fontSize: 15),
-        labelStyle: GoogleFonts.manrope(color: muted, fontSize: 15),
+        hintStyle: _font(color: muted, fontSize: 15),
+        labelStyle: _font(color: muted, fontSize: 15),
       ),
 
       // ✅ ГЛОБАЛЬНЫЙ СТИЛЬ ВКЛАДОК (БЕЗ ОВАЛОВ)
@@ -189,7 +204,7 @@ class AppTheme {
         ),
         labelColor: isDark ? darkText : Colors.white,
         unselectedLabelColor: isDark ? darkTextMuted : Colors.white70,
-        labelStyle: GoogleFonts.manrope(
+        labelStyle: _font(
           fontSize: 14,
           fontWeight: FontWeight.w700,
         ),
@@ -206,7 +221,7 @@ class AppTheme {
         labelBehavior: NavigationDestinationLabelBehavior.alwaysShow,
         labelTextStyle: WidgetStateProperty.resolveWith((states) {
           final selected = states.contains(WidgetState.selected);
-          return GoogleFonts.manrope(
+          return _font(
             fontSize: 11,
             fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
             color: selected ? (isDark ? accentOnDark : primaryNavy) : muted,

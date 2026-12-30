@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:onesignal_flutter/onesignal_flutter.dart';
 
@@ -43,6 +44,15 @@ class NotificationSettingsScreen extends StatelessWidget {
       listenable: SettingsService.instance,
       builder: (context, _) {
         final enabled = SettingsService.instance.notificationsEnabled;
+        if (kIsWeb) {
+          return Scaffold(
+            appBar: AppBar(title: const Text('Уведомления')),
+            body: const Padding(
+              padding: EdgeInsets.all(16),
+              child: Text('В веб-версии push-уведомления и локальные напоминания пока не поддерживаются.'),
+            ),
+          );
+        }
 
         return Scaffold(
           appBar: AppBar(title: const Text('Уведомления')),

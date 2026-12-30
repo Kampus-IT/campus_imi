@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart' show kIsWeb;
 // lib/services/cache_service.dart
 import 'dart:convert';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -11,11 +12,14 @@ class CacheService {
   CacheService._();
 
   // ---------- КЛЮЧИ ----------
-  static const String _mapLessonsKey = 'cached_map_v2';
-  static const String _mapTimeKey = 'cache_time_map_v2';
+  static String _mapLessonsKey(String building) => 'cached_map_v3_$building';
+  static String _mapTimeKey(String building) => 'cache_time_map_v3_$building';
 
   static const String _newsKey = 'cached_news_v3';
   static const String _newsTimeKey = 'cache_time_news_v3';
+  static List<News> _webNews = [];
+  static DateTime? _webNewsTime;
+  static bool _webNewsMigrated = false;
 
   static const String _institutesKey = 'cached_institutes_v3';
   static const String _institutesTimeKey = 'cache_time_institutes_v3';
@@ -23,18 +27,18 @@ class CacheService {
   static const String _groupsKey = 'cached_groups_v3';
 
   static String _lessonsKey(String group) =>
-      'cached_lessons_v3_${_sanitize(group)}';
+      'cached_lessons_v4_${_sanitize(group)}';
 
   static String _lessonsTimeKey(String group) =>
-      'cache_time_lessons_v3_${_sanitize(group)}';
+      'cache_time_lessons_v4_${_sanitize(group)}';
 
   static String _sanitize(String s) =>
-      s.replaceAll(RegExp(r'[^A-Za-z0-9_\-]'), '_');
+      Uri.encodeComponent(s);
 
   // ---------- РАСПИСАНИЕ ----------
   static Future<void> saveLessons(String group, List<Lesson> lessons) async {
     final prefs = await SharedPreferences.getInstance();
-    final data = lessons.map((l) => l.toMap()).toList();
+    final data = lessons.map((l) => {...l.toMap(), 'id': l.id}).toList();
     await prefs.setString(_lessonsKey(group), jsonEncode(data));
     await prefs.setInt(
         _lessonsTimeKey(group), DateTime.now().millisecondsSinceEpoch);
@@ -48,7 +52,7 @@ class CacheService {
       final list = jsonDecode(str) as List;
       return list
           .map((m) =>
-          Lesson.fromMap('', Map<String, dynamic>.from(m as Map)))
+          Lesson.fromMap((m as Map)['id']?.toString() ?? '', Map<String, dynamic>.from(m)))
           .toList();
     } catch (_) {
       return [];
@@ -70,32 +74,32 @@ class CacheService {
   }
 
   // ---------- КАРТА ----------
-  static Future<void> saveMapLessons(List<Lesson> lessons) async {
+  static Future<void> saveMapLessons(String building, List<Lesson> lessons) async {
     final prefs = await SharedPreferences.getInstance();
-    final data = lessons.map((l) => l.toMap()).toList();
-    await prefs.setString(_mapLessonsKey, jsonEncode(data));
-    await prefs.setInt(_mapTimeKey, DateTime.now().millisecondsSinceEpoch);
+    final data = lessons.map((l) => {...l.toMap(), 'id': l.id}).toList();
+    await prefs.setString(_mapLessonsKey(building), jsonEncode(data));
+    await prefs.setInt(_mapTimeKey(building), DateTime.now().millisecondsSinceEpoch);
   }
 
-  static Future<List<Lesson>> loadMapLessons() async {
+  static Future<List<Lesson>> loadMapLessons(String building) async {
     final prefs = await SharedPreferences.getInstance();
-    final str = prefs.getString(_mapLessonsKey);
+    final str = prefs.getString(_mapLessonsKey(building));
     if (str == null) return [];
     try {
       final list = jsonDecode(str) as List;
       return list
           .map((m) =>
-          Lesson.fromMap('', Map<String, dynamic>.from(m as Map)))
+          Lesson.fromMap((m as Map)['id']?.toString() ?? '', Map<String, dynamic>.from(m)))
           .toList();
     } catch (_) {
       return [];
     }
   }
 
-  static Future<bool> isMapFresh(
+  static Future<bool> isMapFresh(String building,
       {Duration maxAge = const Duration(hours: 6)}) async {
     final prefs = await SharedPreferences.getInstance();
-    final ms = prefs.getInt(_mapTimeKey);
+    final ms = prefs.getInt(_mapTimeKey(building));
     if (ms == null) return false;
     return DateTime.now().difference(DateTime.fromMillisecondsSinceEpoch(ms)) <
         maxAge;
@@ -121,13 +125,19 @@ class CacheService {
 
   // ---------- НОВОСТИ ----------
   static Future<void> saveNews(List<News> newsList) async {
+    if (kIsWeb) {
+      _webNews = List<News>.unmodifiable(newsList.take(60));
+      return;
+    }
     final prefs = await SharedPreferences.getInstance();
     // ✅ Исправление: безопасно сериализуем Timestamp
-    final data = newsList.map((n) {
+    final data = newsList.take(100).map((n) {
       final map = n.toMap();
       if (map['createdAt'] is Timestamp) {
         map['createdAt'] =
             (map['createdAt'] as Timestamp).toDate().toIso8601String();
+      } else {
+        map['createdAt'] = n.createdAt?.toIso8601String();
       }
       return <String, dynamic>{...map, 'id': n.id};
     }).toList();
@@ -135,6 +145,19 @@ class CacheService {
   }
 
   static Future<List<News>> loadNews() async {
+    if (kIsWeb) {
+      // localStorage is synchronous and has a small quota; Firestore owns
+      // persistent caching. Keep rich articles in memory during this session.
+      if (!_webNewsMigrated) {
+        _webNewsMigrated = true;
+        try {
+          final prefs = await SharedPreferences.getInstance();
+          await prefs.remove(_newsKey);
+          await prefs.remove(_newsTimeKey);
+        } catch (_) {}
+      }
+      return _webNews;
+    }
     final prefs = await SharedPreferences.getInstance();
     final str = prefs.getString(_newsKey);
     if (str == null) return [];
@@ -167,17 +190,26 @@ class CacheService {
         final db = b.createdAt ?? DateTime.now();
         return db.compareTo(da);
       });
-    await saveNews(merged);
-    return merged;
+    final bounded = merged.take(kIsWeb ? 60 : 100).toList();
+    await saveNews(bounded);
+    return bounded;
   }
 
   static Future<void> saveNewsTime() async {
+    if (kIsWeb) {
+      _webNewsTime = DateTime.now();
+      return;
+    }
     final prefs = await SharedPreferences.getInstance();
     await prefs.setInt(_newsTimeKey, DateTime.now().millisecondsSinceEpoch);
   }
 
   static Future<bool> isNewsFresh(
       {Duration maxAge = const Duration(minutes: 15)}) async {
+    if (kIsWeb) {
+      final saved = _webNewsTime;
+      return saved != null && DateTime.now().difference(saved) < maxAge;
+    }
     final prefs = await SharedPreferences.getInstance();
     final ms = prefs.getInt(_newsTimeKey);
     if (ms == null) return false;
@@ -186,6 +218,11 @@ class CacheService {
   }
 
   static Future<void> invalidateNews() async {
+    if (kIsWeb) {
+      _webNewsTime = null;
+      _webNews = [];
+      return;
+    }
     final prefs = await SharedPreferences.getInstance();
     await prefs.remove(_newsTimeKey);
   }
@@ -248,6 +285,8 @@ class CacheService {
 
   // ---------- ОЧИСТКА ----------
   static Future<void> clearAll() async {
+    _webNews = [];
+    _webNewsTime = null;
     final prefs = await SharedPreferences.getInstance();
     final keys = prefs.getKeys().where((k) =>
     k.startsWith('cached_') || k.startsWith('cache_time_'));
