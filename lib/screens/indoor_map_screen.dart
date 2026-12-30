@@ -3,7 +3,7 @@ import 'dart:convert';
 import 'dart:ui' show FontFeature;
 
 import 'package:cloud_firestore/cloud_firestore.dart';
-import 'package:firebase_auth/firebase_auth.dart'; // ✅ ИМПОРТ
+import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart' show rootBundle;
 import 'package:flutter_svg/flutter_svg.dart';
@@ -12,8 +12,6 @@ import 'package:xml/xml.dart';
 
 import '../models/lesson.dart';
 import '../services/cache_service.dart';
-import '../utils/building_resolver.dart';
-import '../utils/hardcoded_departments.dart';
 import '../utils/room_index.dart';
 import 'map_data.dart';
 import 'map_style.dart';
@@ -23,7 +21,8 @@ class RoomShape {
   final String number;
   final Path path;
   RoomShape(this.number, this.path);
-  Offset get center => path.getBounds().center;
+  late final Rect bounds = path.getBounds();
+  Offset get center => bounds.center;
 }
 
 class MapLabel {
@@ -42,9 +41,13 @@ class FloorPlan {
 
   RoomShape? roomAt(Offset p) {
     for (final r in rooms) {
-      if (r.path.contains(p)) return r;
+      if (r.bounds.contains(p) && r.path.contains(p)) return r;
     }
     return null;
+  }
+
+  RoomShape? roomAtViewport(TransformationController controller, Offset viewportPoint) {
+    return roomAt(controller.toScene(viewportPoint));
   }
 
   RoomShape? byNumber(String n) {
@@ -331,6 +334,7 @@ class _IndoorMapScreenState extends State<IndoorMapScreen> {
   Size _viewport = Size.zero;
   double _fitScale = 0.5;
   bool _loading = true;
+  int _floorGeneration = 0;
   String? _error;
 
   String _asset(int f) => 'assets/maps/${widget.buildingId}_f$f.svg';
@@ -346,69 +350,35 @@ class _IndoorMapScreenState extends State<IndoorMapScreen> {
   Future<void> _init() async {
     _loadLessons();
     await _setFloor(_floor);
-    if (widget.initialRoom != null) {
+    if (mounted && widget.initialRoom != null) {
       await _findRoom(widget.initialRoom!);
     }
   }
 
-  // ✅ ОПТИМИЗИРОВАННЫЙ МЕТОД (без чтения всей базы)
+  // The three GUK blocks share the same Firestore building value.
   Future<void> _loadLessons() async {
-    if (FirebaseAuth.instance.currentUser == null) {
-      final cached = await CacheService.loadMapLessons();
-      if (mounted) setState(() => _lessons = cached);
-      return;
-    }
+    final building = mapBuildingById(widget.buildingId)?.group ?? widget.buildingId;
     try {
-      final current = widget.buildingId;
+      final cached = await CacheService.loadMapLessons(building);
+      if (!mounted) return;
+      if (cached.isNotEmpty) setState(() => _lessons = cached);
+      if (FirebaseAuth.instance.currentUser == null) return;
+      if (await CacheService.isMapFresh(building) && cached.isNotEmpty) return;
 
-      // 1. Пытаемся взять пары из кэша
-      final cached = await CacheService.loadMapLessons();
-      if (cached.isNotEmpty) {
-        if (!mounted) return;
-        setState(() {
-          _lessons = cached;
-        });
-        final isFresh = await CacheService.isMapFresh();
-        if (isFresh) return; // Если кэш свежий — не идем в сеть
-      }
-
-      // 2. Идем в сеть, но с ФИЛЬТРОМ по корпусу
       final snap = await FirebaseFirestore.instance
           .collection('lessons')
-          .where('building', isEqualTo: current) // ✅ Фильтр на сервере
+          .where('building', isEqualTo: building)
           .get();
-
-      final all = snap.docs.map((d) => Lesson.fromMap(d.id, d.data())).toList();
-
-      // 3. Для старых пар без building — фильтруем локально
-      final groupsSnap = await FirebaseFirestore.instance.collection('groups').get();
-      final Map<String, String> groupToInstitute = {};
-      for (final doc in groupsSnap.docs) {
-        final name = doc.data()['name']?.toString() ?? doc.id;
-        final institute = doc.data()['institute']?.toString() ?? '';
-        if (name.isNotEmpty) groupToInstitute[name] = institute;
-      }
-
-      final filtered = all.where((l) {
-        if (l.time.isEmpty || l.time.startsWith('00:00') || l.time == '-') return false;
-        if (l.building.isNotEmpty) {
-          if (current.startsWith('guk')) return l.building == 'guk';
-          return l.building == current;
-        }
-        final institute = groupToInstitute[l.group] ?? '';
-        final defaultBuilding = getBuildingForInstitute(institute);
-        if (defaultBuilding.isEmpty) return false;
-        if (current.startsWith('guk')) return defaultBuilding == 'guk';
-        return defaultBuilding == current;
-      }).toList();
-
-      // 4. Сохраняем в кэш и обновляем UI
-      await CacheService.saveMapLessons(filtered);
-      if (mounted) {
-        setState(() {
-          _lessons = filtered;
-        });
-      }
+      final filtered = snap.docs
+          .map((d) => Lesson.fromMap(d.id, d.data()))
+          .where((l) => l.time.isNotEmpty &&
+              !l.time.startsWith('00:00') && l.time != '-')
+          .toList();
+      if (mounted) setState(() => _lessons = filtered);
+      // The previous implementation read the entire groups collection,
+      // although the building equality query can never return legacy rows
+      // with an empty/missing building.
+      await CacheService.saveMapLessons(building, filtered);
     } catch (e) {
       debugPrint('Ошибка загрузки пар для карты: $e');
     }
@@ -429,9 +399,11 @@ class _IndoorMapScreenState extends State<IndoorMapScreen> {
   }
 
   Future<void> _setFloor(int f) async {
+    if (!mounted) return;
+    final generation = ++_floorGeneration;
     setState(() => _loading = true);
     final plan = await _getPlan(f);
-    if (!mounted) return;
+    if (!mounted || generation != _floorGeneration) return;
     setState(() {
       _floor = f;
       _plan = plan;
@@ -442,12 +414,15 @@ class _IndoorMapScreenState extends State<IndoorMapScreen> {
       _routeStart = null;
       _loading = false;
     });
-    WidgetsBinding.instance.addPostFrameCallback((_) => _fitToScreen());
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && generation == _floorGeneration) _fitToScreen();
+    });
   }
 
   void _fitToScreen() {
-    if (_plan == null || _viewport == Size.zero) return;
-    final s = (_viewport.width / _plan!.size.width).clamp(0.0, _viewport.height / _plan!.size.height);
+    if (!mounted || _plan == null || _viewport.isEmpty) return;
+    final s = (_viewport.width / _plan!.size.width)
+        .clamp(0.0, _viewport.height / _plan!.size.height).toDouble();
     _fitScale = s;
     final dx = (_viewport.width - _plan!.size.width * s) / 2;
     final dy = (_viewport.height - _plan!.size.height * s) / 2;
@@ -455,13 +430,13 @@ class _IndoorMapScreenState extends State<IndoorMapScreen> {
   }
 
   void _centerOn(Offset c, {double? scale}) {
-    final s = scale ?? (_fitScale * 3.2);
+    final s = (scale ?? (_fitScale * 3.2)).clamp(0.01, 8.0).toDouble();
     _transform.value = Matrix4.identity()..translate(_viewport.width / 2, _viewport.height / 2)..scale(s)..translate(-c.dx, -c.dy);
   }
 
   void _fitBounds(Rect r) {
     const pad = 80.0;
-    final s = ((_viewport.width) / (r.width + pad * 2)).clamp(0.0, (_viewport.height * 0.6) / (r.height + pad * 2)).clamp(_fitScale, 4.0);
+    final s = ((_viewport.width) / (r.width + pad * 2)).clamp(0.0, (_viewport.height * 0.6) / (r.height + pad * 2)).clamp(_fitScale.clamp(0.01, 4.0), 4.0).toDouble();
     _centerOn(r.center, scale: s);
   }
 
@@ -474,9 +449,10 @@ class _IndoorMapScreenState extends State<IndoorMapScreen> {
   }
 
   Future<void> _select(RoomShape? r) async {
+    if (!mounted) return;
     setState(() {
       _selected = r;
-      _info = null;
+      _info = r == null ? null : RoomInfo(title: 'Аудитория ${r.number}');
       if (r != null) _route = null;
     });
     if (r == null) return;
@@ -486,7 +462,7 @@ class _IndoorMapScreenState extends State<IndoorMapScreen> {
       final m = d.data();
       setState(() => _info = RoomInfo(title: m?['title'] ?? 'Аудитория ${r.number}', description: m?['description'] ?? '', department: m?['department'] ?? ''));
     } catch (_) {
-      if (mounted) setState(() => _info = RoomInfo(title: 'Аудитория ${r.number}'));
+      if (mounted && _selected == r) setState(() => _info = RoomInfo(title: 'Аудитория ${r.number}'));
     }
   }
 
@@ -501,9 +477,15 @@ class _IndoorMapScreenState extends State<IndoorMapScreen> {
       final plan = await _getPlan(f);
       final room = plan?.byNumber(number);
       if (room != null) {
-        if (f != _floor) await _setFloor(f);
-        await _select(room);
+        if (f != _floor) {
+          await _setFloor(f);
+          if (!mounted || _floor != f) return;
+          // Wait until the new floor's post-layout fit is applied.
+          await WidgetsBinding.instance.endOfFrame;
+        }
+        if (!mounted || _floor != f) return;
         _centerOn(room.center);
+        await _select(room);
         return;
       }
     }
@@ -511,7 +493,10 @@ class _IndoorMapScreenState extends State<IndoorMapScreen> {
   }
 
   Future<void> _buildRoute(String from, String to) async {
-    final g = await _getGraph(_floor);
+    final floor = _floor;
+    final generation = _floorGeneration;
+    final g = await _getGraph(floor);
+    if (!mounted || generation != _floorGeneration) return;
     final plan = _plan;
     if (g == null || plan == null) return _toast('Для этого этажа ещё нет графа маршрутов');
     final path = g.route(from, to);
@@ -528,7 +513,9 @@ class _IndoorMapScreenState extends State<IndoorMapScreen> {
   Future<void> _routeFromStairs() async {
     final r = _selected;
     if (r == null) return;
+    final generation = _floorGeneration;
     final g = await _getGraph(_floor);
+    if (!mounted || generation != _floorGeneration || _selected != r) return;
     if (g == null) return _toast('Для этого этажа ещё нет графа маршрутов');
     final path = g.routeFromNearestStairs(r.number);
     if (path == null) return _toast('Для кабинета ${r.number} маршрут пока недоступен');
@@ -689,7 +676,9 @@ class _IndoorMapScreenState extends State<IndoorMapScreen> {
 
   void _zoom(double f) {
     final c = Offset(_viewport.width / 2, _viewport.height / 2);
-    final m = Matrix4.identity()..translate(c.dx, c.dy)..scale(f)..translate(-c.dx, -c.dy);
+    final current = _transform.value.getMaxScaleOnAxis();
+    final next = (current * f).clamp(0.01, 8.0).toDouble();
+    final m = Matrix4.identity()..translate(c.dx, c.dy)..scale(next / current)..translate(-c.dx, -c.dy);
     _transform.value = m * _transform.value;
   }
 
@@ -726,35 +715,71 @@ class _IndoorMapScreenState extends State<IndoorMapScreen> {
 
   Widget _buildMap() {
     return LayoutBuilder(builder: (context, c) {
-      _viewport = Size(c.maxWidth, c.maxHeight);
+      final viewport = Size(c.maxWidth, c.maxHeight);
+      if (_viewport != viewport) {
+        final firstLayout = _viewport.isEmpty;
+        _viewport = viewport;
+        // Standalone PWA / screen rotation / keyboard: let Flutter own
+        // layout, then fit using the new viewport rather than an old size.
+        if (!firstLayout && _plan != null && !_loading) {
+          final generation = _floorGeneration;
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (mounted && generation == _floorGeneration &&
+                _viewport == viewport) _fitToScreen();
+          });
+        }
+      }
       if (_loading) return const Center(child: CircularProgressIndicator());
       final plan = _plan;
       if (plan == null) return Center(child: Text(_error ?? 'Нет плана'));
 
-      return InteractiveViewer(
-        transformationController: _transform,
-        constrained: false,
-        minScale: 0.1,
-        maxScale: 8,
-        boundaryMargin: const EdgeInsets.all(2000),
+      // Tap details belong to the *viewport*, not to an SVG layer.
+      // Apply the inverse transform once (never manually apply devicePixelRatio).
+      return SizedBox.fromSize(
+        size: viewport,
         child: GestureDetector(
-          onTapUp: (d) => _onTapRoom(plan.roomAt(d.localPosition)),
-          child: SizedBox(
-            width: plan.size.width,
-            height: plan.size.height,
-            child: Stack(children: [
-              SvgPicture.string(plan.svg, width: plan.size.width, height: plan.size.height, fit: BoxFit.fill),
-              CustomPaint(size: plan.size, painter: _HighlightPainter(_selected?.path)),
-              if (_route != null) CustomPaint(size: plan.size, painter: _RoutePainter(_route!)),
-              AnimatedBuilder(
-                animation: _transform,
-                builder: (_, __) {
-                  final scale = _transform.value.getMaxScaleOnAxis();
-                  if (scale < _fitScale * 1.6) return const SizedBox.shrink();
-                  return CustomPaint(size: plan.size, painter: _LabelPainter(plan.labels, scale));
-                },
-              ),
-            ]),
+          behavior: HitTestBehavior.opaque,
+          onTapUp: (details) {
+            if (_loading || _plan != plan) return;
+            _onTapRoom(plan.roomAtViewport(_transform, details.localPosition));
+          },
+          child: InteractiveViewer(
+            transformationController: _transform,
+            alignment: Alignment.topLeft,
+            constrained: false,
+            minScale: 0.01,
+            maxScale: 8,
+            boundaryMargin: const EdgeInsets.all(2000),
+            child: SizedBox(
+              width: plan.size.width,
+              height: plan.size.height,
+              child: Stack(children: [
+                RepaintBoundary(
+                  child: SvgPicture.string(plan.svg, width: plan.size.width,
+                      height: plan.size.height, fit: BoxFit.fill),
+                ),
+                IgnorePointer(child: CustomPaint(size: plan.size,
+                    painter: _HighlightPainter(_selected?.path))),
+                if (_route != null)
+                  IgnorePointer(child: CustomPaint(size: plan.size,
+                      painter: _RoutePainter(_route!))),
+                IgnorePointer(
+                  child: RepaintBoundary(
+                    child: AnimatedBuilder(
+                      animation: _transform,
+                      builder: (_, __) {
+                        final scale = _transform.value.getMaxScaleOnAxis();
+                        if (scale < _fitScale * 1.6) return const SizedBox.shrink();
+                        // Avoid relayout of all room labels for tiny scale changes.
+                        final bucket = (scale * 16).round().clamp(1, 128) / 16;
+                        return CustomPaint(size: plan.size,
+                            painter: _LabelPainter(plan.labels, bucket));
+                      },
+                    ),
+                  ),
+                ),
+              ]),
+            ),
           ),
         ),
       );
@@ -1045,6 +1070,7 @@ class _LabelPainter extends CustomPainter {
       canvas.translate(l.pos.dx, l.pos.dy);
       canvas.rotate(l.rotation);
       tp.paint(canvas, Offset(-tp.width / 2, -tp.height / 2));
+      tp.dispose();
       canvas.restore();
     }
   }

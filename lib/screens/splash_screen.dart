@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart' show kIsWeb;
 // lib/screens/splash_screen.dart
 import 'package:flutter/material.dart';
 import '../theme/app_theme.dart';
@@ -110,7 +111,11 @@ class _SplashScreenState extends State<SplashScreen>
       begin: const Offset(0, 0.12),
       end: Offset.zero,
     ).animate(CurvedAnimation(parent: _controller, curve: Curves.easeOutCubic));
-    _controller.forward();
+    if (kIsWeb) {
+      _controller.value = 1;
+    } else {
+      _controller.forward();
+    }
   }
 
   @override

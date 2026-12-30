@@ -35,7 +35,7 @@ void main() async {
     // ✅ ВКЛЮЧАЕМ КЭШИРОВАНИЕ (экономит десятки тысяч чтений)
     FirebaseFirestore.instance.settings = const Settings(
       persistenceEnabled: true,
-      cacheSizeBytes: Settings.CACHE_SIZE_UNLIMITED,
+      cacheSizeBytes: 40 * 1024 * 1024,
     );
   } catch (e) {
     debugPrint('Firebase init error: $e');
@@ -45,26 +45,21 @@ void main() async {
 
   await _initOptionalServices();
 
-  await SystemChrome.setPreferredOrientations([DeviceOrientation.portraitUp]);
+  if (!kIsWeb) {
+    await SystemChrome.setPreferredOrientations([DeviceOrientation.portraitUp]);
+  }
   runApp(const CampusApp());
 }
 
 Future<void> _initOptionalServices() async {
-  try {
-    await Supabase.initialize(
-      url: 'https://nuioftskrpglkuzthylz.supabase.co',
-      anonKey: 'sb_publishable_JS4T9X637rNcaD5FKeddyw_018lwRuW',
-    );
-  } catch (e) { debugPrint('Supabase init error: $e'); }
+  await Future.wait<void>([
+    _initSupabase(),
+    _loadSettings(),
+  ]);
 
-  try {
-    await SettingsService.instance.loadSettings();
-  } catch (e) { debugPrint('Settings load error: $e'); }
-
-  try {
-    await NotificationService.initialize();
-  } catch (e) { debugPrint('Notification init error: $e'); }
-
+  // OneSignal Flutter and local notifications are native plugins.
+  // Do not call their platform channels on web.
+  if (kIsWeb) return;
   try {
     if (kDebugMode) OneSignal.Debug.setLogLevel(OSLogLevel.verbose);
     OneSignal.initialize("dca38e09-702f-4808-95e4-ecbb2213dfd1");
@@ -100,6 +95,24 @@ Future<void> _initOptionalServices() async {
       } catch (e) { debugPrint('Push navigation error: $e'); }
     });
   } catch (e) { debugPrint('OneSignal init error: $e'); }
+  try {
+    await NotificationService.initialize();
+  } catch (e) { debugPrint('Notification init error: $e'); }
+}
+
+Future<void> _initSupabase() async {
+  try {
+    await Supabase.initialize(
+      url: 'https://nuioftskrpglkuzthylz.supabase.co',
+      anonKey: 'sb_publishable_JS4T9X637rNcaD5FKeddyw_018lwRuW',
+    );
+  } catch (e) { debugPrint('Supabase init error: $e'); }
+}
+
+Future<void> _loadSettings() async {
+  try {
+    await SettingsService.instance.loadSettings();
+  } catch (e) { debugPrint('Settings load error: $e'); }
 }
 
 class _InitErrorApp extends StatelessWidget {
@@ -166,10 +179,12 @@ class AuthWrapper extends StatefulWidget {
 }
 
 class _AuthWrapperState extends State<AuthWrapper> {
+  late Stream<User?> _authStream = FirebaseAuth.instance.userChanges();
+
   @override
   Widget build(BuildContext context) {
     return StreamBuilder<User?>(
-      stream: FirebaseAuth.instance.userChanges(),
+      stream: _authStream,
       builder: (context, snapshot) {
         if (snapshot.connectionState == ConnectionState.waiting) {
           return const Scaffold(body: Center(child: CircularProgressIndicator()));
@@ -184,7 +199,9 @@ class _AuthWrapperState extends State<AuthWrapper> {
                   const SizedBox(height: 16),
                   const Text('Не удалось проверить вход. Попробуйте ещё раз.', textAlign: TextAlign.center),
                   const SizedBox(height: 16),
-                  ElevatedButton(onPressed: () => FirebaseAuth.instance.signOut(), child: const Text('Попробовать снова')),
+                  ElevatedButton(onPressed: () => setState(() {
+                    _authStream = FirebaseAuth.instance.userChanges();
+                  }), child: const Text('Попробовать снова')),
                 ],
               ),
             ),
@@ -195,14 +212,14 @@ class _AuthWrapperState extends State<AuthWrapper> {
         if (!user.emailVerified) {
           return VerifyEmailScreen(onVerified: () { if (mounted) setState(() {}); });
         }
-        return const _AppEntry();
+        return _AppEntry(key: ValueKey(user.uid));
       },
     );
   }
 }
 
 class _AppEntry extends StatefulWidget {
-  const _AppEntry();
+  const _AppEntry({super.key});
   @override
   State<_AppEntry> createState() => _AppEntryState();
 }

@@ -197,7 +197,7 @@ class ScheduleService {
       List<DateTime> oddWeeks, {
         int? userSubgroup,
       }) async {
-    if (oddWeeks.isEmpty) return;
+    if (kIsWeb || oddWeeks.isEmpty) return;
     try {
       final now = DateTime.now();
       final list = occurrences(all, now, oddWeeks,

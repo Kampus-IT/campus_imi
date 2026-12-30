@@ -1,5 +1,4 @@
 import '../utils/error_text.dart';
-import 'dart:io';
 import 'package:excel/excel.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
@@ -20,12 +19,14 @@ class _AdminImportCalendarScreenState extends State<AdminImportCalendarScreen> {
       FilePickerResult? result = await FilePicker.platform.pickFiles(
         type: FileType.custom,
         allowedExtensions: ['xlsx'],
+        withData: true,
       );
 
-      if (result == null) return;
+      if (result == null || !mounted) return;
       setState(() => _isLoading = true);
 
-      var bytes = File(result.files.single.path!).readAsBytesSync();
+      final bytes = result.files.single.bytes;
+      if (bytes == null) throw StateError('Не удалось прочитать файл');
       var excel = Excel.decodeBytes(bytes);
 
       List<String> oddWeeks = [];

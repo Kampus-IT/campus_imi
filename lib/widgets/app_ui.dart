@@ -178,7 +178,7 @@ class AppIconBox extends StatelessWidget {
   }
 }
 
-/// Фильтр-чип (категории новостей и т.п.). Минимальная высота нажатия 40.
+/// Фильтр-чип (категории новостей и т.п.). Минимальная высота нажатия 48.
 class AppChip extends StatelessWidget {
   final String label;
   final bool selected;
@@ -203,7 +203,7 @@ class AppChip extends StatelessWidget {
         customBorder: const StadiumBorder(),
         onTap: onTap,
         child: ConstrainedBox(
-          constraints: const BoxConstraints(minHeight: 40),
+          constraints: const BoxConstraints(minHeight: 48),
           child: Padding(
             padding: const EdgeInsets.symmetric(horizontal: 14),
             child: Center(
@@ -249,24 +249,28 @@ class AppSegmented extends StatelessWidget {
         children: [
           for (int i = 0; i < labels.length; i++)
             Expanded(
-              child: GestureDetector(
-                behavior: HitTestBehavior.opaque,
-                onTap: () => onChanged(i),
-                child: Container(
-                  constraints: const BoxConstraints(minHeight: 40),
-                  alignment: Alignment.center,
-                  decoration: BoxDecoration(
-                    color: i == index ? Theme.of(context).cardColor : Colors.transparent,
-                    borderRadius: BorderRadius.circular(9),
-                  ),
-                  child: Text(
-                    labels[i],
-                    style: TextStyle(
-                      fontSize: 13,
-                      fontWeight: i == index ? FontWeight.w700 : FontWeight.w500,
-                      color: i == index
-                          ? Theme.of(context).textTheme.bodyMedium?.color
-                          : appMutedColor(context),
+              child: Semantics(
+                button: true,
+                selected: i == index,
+                child: GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onTap: () => onChanged(i),
+                  child: Container(
+                    constraints: const BoxConstraints(minHeight: 48),
+                    alignment: Alignment.center,
+                    decoration: BoxDecoration(
+                      color: i == index ? Theme.of(context).cardColor : Colors.transparent,
+                      borderRadius: BorderRadius.circular(9),
+                    ),
+                    child: Text(
+                      labels[i],
+                      style: TextStyle(
+                        fontSize: 13,
+                        fontWeight: i == index ? FontWeight.w700 : FontWeight.w500,
+                        color: i == index
+                            ? Theme.of(context).textTheme.bodyMedium?.color
+                            : appMutedColor(context),
+                      ),
                     ),
                   ),
                 ),

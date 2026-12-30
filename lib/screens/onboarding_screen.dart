@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart' show MissingPluginException;
 import 'package:permission_handler/permission_handler.dart';
@@ -32,6 +33,10 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
   }
 
   Future<void> _checkCurrentPermissions() async {
+    if (kIsWeb) {
+      setState(() => _loading = false);
+      return;
+    }
     try {
       final notif = await Permission.notification.isGranted;
       if (!mounted) return;
@@ -49,6 +54,7 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
   }
 
   Future<void> _requestNotifications() async {
+    if (kIsWeb) return;
     try {
       final status = await Permission.notification.request();
       if (!mounted) return;
@@ -120,12 +126,13 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
               ),
               const SizedBox(height: 8),
               Text(
+                kIsWeb ? 'Осталось принять политику конфиденциальности.' :
                 'Осталось принять политику конфиденциальности. Уведомления можно включить сейчас или позже в настройках.',
                 textAlign: TextAlign.center,
                 style: TextStyle(color: muted, height: 1.4),
               ),
               const SizedBox(height: 28),
-              AppCard(
+              if (!kIsWeb) AppCard(
                 padding: const EdgeInsets.all(14),
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,

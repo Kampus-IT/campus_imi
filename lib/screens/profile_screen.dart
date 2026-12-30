@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
@@ -142,7 +143,9 @@ class _ProfileScreenState extends State<ProfileScreen> with AutomaticKeepAliveCl
       final credential = EmailAuthProvider.credential(email: email, password: password);
       await user.reauthenticateWithCredential(credential);
       await FirebaseFirestore.instance.collection('users').doc(user.uid).delete();
-      try { OneSignal.logout(); } catch (_) {}
+      if (!kIsWeb) {
+        try { await OneSignal.logout(); } catch (_) {}
+      }
 
       try {
         await user.delete();
