@@ -83,6 +83,35 @@ void main() {
     expect(find.byKey(const ValueKey('map-room-752')), findsOneWidget);
     expect(tester.takeException(), isNull);
 
+    Future<void> mode(String label) async {
+      await tester.tap(find.byKey(const ValueKey('map-mode')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text(label));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('map-room-752')), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    }
+
+    const view = ValueKey('volume-viewport');
+    await mode('2.5D · Изометрия');
+    expect(find.text('7 этаж · 2.5D'), findsOneWidget);
+    await tester.tap(find.byKey(view));
+    await tester.pump();
+    expect(find.byKey(const ValueKey('map-room-752')), findsOneWidget);
+    await mode('3D · Вращение');
+    await tester.drag(find.byKey(view),const Offset(48,16));
+    await tester.pump();
+    await tester.tap(find.byTooltip('Приблизить'));
+    await tester.pump();
+    await tester.tap(find.byKey(view));
+    await tester.pump();
+    expect(find.byKey(const ValueKey('map-room-752')), findsOneWidget);
+    await tester.tap(find.byTooltip('Все этажи'));
+    await waitFor(find.byTooltip('Один этаж'));
+    await tester.tap(find.byTooltip('Один этаж'));
+    await tester.pumpAndSettle();
+    await mode('2D · План');
+    expect(find.text('7 этаж · 2D'), findsOneWidget);
     tester.view.physicalSize = const Size(844, 390);
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 400));

@@ -1,7 +1,7 @@
 name: Map checks
 on:
   pull_request:
-    branches: [map-redesign]
+    branches: [map-redesign, campus-navigation]
 permissions:
   contents: read
 jobs:
