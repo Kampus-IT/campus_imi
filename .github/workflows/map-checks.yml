@@ -1,0 +1,23 @@
+name: Map checks
+on:
+  push:
+    branches: [campus-navigation]
+  pull_request:
+    branches: [map-redesign]
+permissions:
+  contents: read
+jobs:
+  map:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+      - run: python3 scripts/check_map_assets.py
+      - run: flutter pub get
+      - run: flutter test test/map_paths_test.dart test/map_redesign_test.dart
+      - run: flutter build web --release --base-href /campus_imi/

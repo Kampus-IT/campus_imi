@@ -184,7 +184,7 @@ class LessonTile extends StatelessWidget {
                       const SizedBox(height: 2),
                       InkWell(
                         borderRadius: BorderRadius.circular(8),
-                        onTap: () => IndoorMapScreen.openForRoom(context, lesson.room),
+                        onTap: () => IndoorMapScreen.openForRoom(context, lesson.room, building: lesson.building),
                         child: ConstrainedBox(
                           constraints: const BoxConstraints(minHeight: 32),
                           child: Row(

@@ -7,6 +7,7 @@ import 'package:intl/date_symbol_data_local.dart';
 import 'package:intl/intl.dart';
 
 import '../models/lesson.dart';
+import 'indoor_map_screen.dart';
 import '../services/cache_service.dart';
 import '../services/schedule_service.dart';
 import '../theme/app_theme.dart';
@@ -329,6 +330,9 @@ class _ScheduleScreenState extends State<ScheduleScreen>
       userSubgroup: subgroup,
     );
 
+    final now = DateTime.now();
+    final next = ScheduleService.next(ScheduleService.occurrences(
+        all, now, _oddWeeks, userSubgroup: subgroup), now);
     return ListView(
       physics: const AlwaysScrollableScrollPhysics(),
       padding: EdgeInsets.zero, // Убираем дефолтные отступы списка
@@ -366,6 +370,15 @@ class _ScheduleScreenState extends State<ScheduleScreen>
             ),
           ),
         ),
+        if (next != null && next.lesson.room.trim().isNotEmpty)
+          ListTile(
+            leading: const Icon(Icons.near_me_outlined),
+            title: Text('Следующая пара · ${next.lesson.subject}'),
+            subtitle: Text("${DateFormat('dd.MM HH:mm').format(next.start)} · ${next.lesson.room}"),
+            trailing: const Icon(Icons.map_outlined),
+            onTap: () => IndoorMapScreen.openForRoom(context, next.lesson.room,
+                building: next.lesson.building),
+          ),
         if (lessons.isEmpty)
           const Padding(
             padding: EdgeInsets.only(top: 48),
