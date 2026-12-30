@@ -54,26 +54,38 @@ void main() {
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
     SharedPreferences.setMockInitialValues({});
+    // Asset decoding can run outside the fake clock. Wait for the observable
+    // UI state without waiting for an indeterminate animation to stop.
+    Future<void> waitFor(Finder target) async {
+      for (var frame = 0; frame < 100 && target.evaluate().isEmpty; frame++) {
+        await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 20)));
+        await tester.pump(const Duration(milliseconds: 50));
+      }
+      expect(target, findsWidgets);
+      await tester.pump(const Duration(milliseconds: 300));
+    }
+
     await tester.pumpWidget(const MaterialApp(home: IndoorMapScreen()));
-    await tester.pumpAndSettle();
+    await waitFor(find.text('1 этаж · 2D'));
     final first = find.byKey(const ValueKey('map-floor-1'));
     final second = find.byKey(const ValueKey('map-floor-2'));
     expect(tester.getRect(first).right, lessThan(tester.getRect(second).left));
     await tester.tap(second);
-    await tester.pumpAndSettle();
+    await waitFor(find.text('2 этаж · 2D'));
     expect(find.text('2 этаж · 2D'), findsOneWidget);
     expect(tester.getRect(first).right, lessThan(tester.getRect(second).left));
 
     await tester.enterText(find.byKey(const ValueKey('map-search')), '752');
-    await tester.pumpAndSettle();
+    await waitFor(find.widgetWithText(ListTile, '752'));
     await tester.tap(find.widgetWithText(ListTile, '752').first);
-    await tester.pumpAndSettle();
+    await waitFor(find.byKey(const ValueKey('map-room-752')));
     expect(find.text('7 этаж · 2D'), findsOneWidget);
     expect(find.byKey(const ValueKey('map-room-752')), findsOneWidget);
     expect(tester.takeException(), isNull);
 
     tester.view.physicalSize = const Size(844, 390);
-    await tester.pumpAndSettle();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
     expect(find.byKey(const ValueKey('map-room-752')), findsOneWidget);
     expect(tester.takeException(), isNull);
   });

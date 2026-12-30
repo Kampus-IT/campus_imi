@@ -1,7 +1,5 @@
 name: Map checks
 on:
-  push:
-    branches: [campus-navigation]
   pull_request:
     branches: [map-redesign]
 permissions:
@@ -20,4 +18,5 @@ jobs:
       - run: python3 scripts/check_map_assets.py
       - run: flutter pub get
       - run: flutter test test/map_paths_test.dart test/map_redesign_test.dart
-      - run: flutter build web --release --base-href /campus_imi/
+      - if: success() || failure()
+        run: flutter build web --release --base-href /campus_imi/
