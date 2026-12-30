@@ -1,0 +1,187 @@
+rules_version = '2';
+// Staging candidate only. See security/README.md before any rollout.
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() { return request.auth != null; }
+    function verified() {
+      return signedIn() && request.auth.token.get('email_verified', false) == true;
+    }
+    function own(uid) { return signedIn() && request.auth.uid == uid; }
+    function profilePath() {
+      return /databases/$(database)/documents/users/$(request.auth.uid);
+    }
+    function hasProfile() { return signedIn() && exists(profilePath()); }
+    function profile() { return get(profilePath()).data; }
+    function admin() {
+      return verified() && request.auth.token.get('admin', false) == true;
+    }
+    function activist() {
+      return verified() && hasProfile() && profile().get('role', '') == 'activist'
+        && profile().get('membershipVerified', false) == true;
+    }
+    function member(group) {
+      return verified() && hasProfile() && profile().get('membershipVerified', false) == true
+        && group != '' && profile().get('group', '') == group;
+    }
+    function groupEditor(group) {
+      return admin() || (member(group) && profile().get('groupRole', '') in ['head', 'deputy']);
+    }
+    function changed() { return request.resource.data.diff(resource.data).affectedKeys(); }
+    function bounded(v, min, max) { return v is string && v.size() >= min && v.size() <= max; }
+    function editableProfile() {
+      let d = request.resource.data;
+      return changed().hasOnly(['name','phone','photoUrl','photoBase64','subgroup'])
+        && bounded(d.get('name', ''), 1, 150)
+        && bounded(d.get('phone', ''), 0, 32)
+        && bounded(d.get('photoUrl', ''), 0, 2048)
+        && (d.get('photoUrl', '') == '' || d.photoUrl.matches('https://.*'))
+        && bounded(d.get('photoBase64', ''), 0, 700000)
+        && (d.get('subgroup', null) == null || d.subgroup in [1,2]);
+    }
+    // Private profile: membership, roles, point awards and creation are server-managed.
+    match /users/{uid} {
+      allow get: if own(uid) || admin();
+      allow list: if admin();
+      allow update: if own(uid) && verified() && editableProfile();
+      allow create, delete: if false;
+      match /blocked/{blockedId} {
+        allow read, delete: if own(uid) && verified();
+        allow create, update: if own(uid) && verified()
+          && blockedId != uid
+          && request.resource.data.keys().hasOnly(['name','createdAt'])
+          && bounded(request.resource.data.name, 1, 150)
+          && request.resource.data.createdAt == request.time;
+      }
+    }
+    // Backend publishes minimal, non-sensitive projections after migration.
+    match /public_profiles/{uid} {
+      allow read: if verified();
+      allow write: if false;
+    }
+    match /group_directory/{groupId} {
+      allow read: if true;
+      allow write: if false;
+    }
+    match /groups/{g} {
+      allow read, write: if admin();
+      match /chat/{id} {
+        allow read: if member(g) || admin();
+        allow create: if member(g)
+          && request.resource.data.keys().hasOnly(['authorId','authorName','text','createdAt'])
+          && request.resource.data.authorId == request.auth.uid
+          && request.resource.data.authorName == profile().get('name', '')
+          && bounded(request.resource.data.authorName, 1, 150)
+          && bounded(request.resource.data.text, 1, 1000)
+          && request.resource.data.createdAt == request.time;
+        allow delete: if groupEditor(g) || (member(g) && resource.data.authorId == request.auth.uid);
+      }
+      match /materials/{id} {
+        allow read: if member(g) || admin();
+        // Object storage authorization must be implemented separately before release.
+        allow create: if groupEditor(g) && request.resource.data.createdBy == request.auth.uid
+          && request.resource.data.createdAt == request.time
+          && request.resource.data.updatedAt == request.time;
+        allow update: if groupEditor(g)
+          && request.resource.data.createdBy == resource.data.createdBy
+          && request.resource.data.createdAt == resource.data.createdAt
+          && request.resource.data.updatedAt == request.time;
+        allow delete: if groupEditor(g);
+      }
+    }
+
+    function eventManager() {
+      return admin() || (activist() && resource.data.organizerId == request.auth.uid);
+    }
+    function validEvent(d) {
+      return d.points is int && d.points >= 0 && (admin() || d.points <= 20)
+        && bounded(d.title, 1, 200)
+        && bounded(d.description, 0, 10000)
+        && bounded(d.location, 0, 500)
+        && (d.get('endTime', null) == null || d.endTime is timestamp);
+    }
+    function selfEnrollment() {
+      let before = resource.data.get('participants', []);
+      let after = request.resource.data.get('participants', []);
+      let oldTimes = resource.data.get('registeredAt', {});
+      let times = request.resource.data.get('registeredAt', {});
+      let uid = request.auth.uid;
+      return changed().hasOnly(['participants','registeredAt'])
+        && after is list && times is map && after.size() == after.toSet().size()
+        && before.toSet().difference(after.toSet()).hasOnly([uid])
+        && after.toSet().difference(before.toSet()).hasOnly([uid])
+        && times.diff(oldTimes).affectedKeys().hasOnly([uid])
+        && ((uid in after && !(uid in before) && times.get(uid, null) == request.time)
+          || (!(uid in after) && uid in before && !(uid in times)));
+    }
+    match /events/{eventId} {
+      allow read: if verified();
+      allow create: if (admin() || activist())
+        && request.resource.data.keys().hasOnly(['title','description','date','time','location','points',
+          'organizer','organizerId','organizerRole','departmentId','imageUrl','imageBase64',
+          'participants','registeredAt','attended','endTime','finalized','createdAt'])
+        && request.resource.data.organizerId == request.auth.uid
+        && request.resource.data.organizerRole == (admin() ? 'admin' : 'activist')
+        && request.resource.data.finalized == false
+        && request.resource.data.participants == []
+        && request.resource.data.registeredAt == {}
+        && request.resource.data.attended == []
+        && validEvent(request.resource.data);
+      allow update: if verified() && resource.data.get('finalized', false) == false && (
+        (eventManager() && changed().hasOnly(['title','description','date','time','location','points',
+          'organizer','departmentId','imageUrl','imageBase64','endTime']) && validEvent(request.resource.data))
+        || (eventManager() && changed().hasOnly(['attended'])
+          && request.resource.data.attended is list
+          && request.resource.data.attended.size() == request.resource.data.attended.toSet().size()
+          && resource.data.get('participants', []).toSet().hasAll(request.resource.data.attended.toSet()))
+        || ((resource.data.get('endTime', null) == null || request.time < resource.data.endTime)
+            && selfEnrollment())
+      );
+      allow delete: if eventManager() && resource.data.get('finalized', false) == false;
+      // Finalization and point awards must use one audited server transaction.
+    }
+    match /support_tickets/{id} {
+      allow create: if verified() && hasProfile()
+        && request.resource.data.keys().hasOnly(['uid','userName','group','category','message',
+          'status','createdAt','reply','repliedAt','autoReply'])
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.userName == profile().get('name', '')
+        && request.resource.data.group == profile().get('group', '')
+        && bounded(request.resource.data.category, 1, 120)
+        && bounded(request.resource.data.message, 1, 2000)
+        && request.resource.data.status == 'new'
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.repliedAt == request.time
+        && request.resource.data.autoReply == true
+        && request.resource.data.reply == 'Спасибо за обращение! Мы получили его и ответим в ближайшее время. Обычно это занимает 1–2 рабочих дня.';
+      allow read: if admin() || (verified() && resource.data.uid == request.auth.uid);
+      allow update: if admin() && changed().hasOnly(['status','reply','repliedAt','autoReply'])
+        && request.resource.data.status in ['new','in_progress','resolved']
+        && bounded(request.resource.data.get('reply',''), 0, 4000);
+      allow delete: if admin();
+    }
+    match /reports/{id} {
+      allow create: if verified() && member(request.resource.data.groupId)
+        && request.resource.data.keys().hasOnly(['reporterId','groupId','messageId','authorId','text','reason','createdAt'])
+        && request.resource.data.reporterId == request.auth.uid
+        && bounded(request.resource.data.messageId, 1, 150)
+        && bounded(request.resource.data.authorId, 1, 150)
+        && bounded(request.resource.data.text, 0, 500)
+        && bounded(request.resource.data.reason, 1, 200)
+        && request.resource.data.createdAt == request.time;
+      allow read, update, delete: if admin();
+    }
+
+    // Intentionally public content only; do not store private information here.
+    match /news/{id} { allow read: if true; allow write: if admin(); }
+    match /departments/{id} { allow read: if true; allow write: if admin(); }
+    match /buildings/{id} {
+      allow read: if true; allow write: if admin();
+      match /rooms/{roomId} { allow read: if true; allow write: if admin(); }
+    }
+    match /lessons/{id} { allow read: if verified(); allow write: if admin(); }
+    match /subjects/{id} { allow read: if verified(); allow write: if admin(); }
+    match /calendar_plan/{id} { allow read: if verified(); allow write: if admin(); }
+    match /semester_calendar/{id} { allow read: if verified(); allow write: if admin(); }
+    match /{document=**} { allow read, write: if false; }
+  }
+}
