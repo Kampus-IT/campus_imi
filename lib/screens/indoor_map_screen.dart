@@ -13,6 +13,8 @@ import 'package:xml/xml.dart';
 import '../models/lesson.dart';
 import '../services/cache_service.dart';
 import '../utils/room_index.dart';
+import '../utils/map_room_catalog.dart';
+import '../theme/app_theme.dart';
 import 'map_data.dart';
 import 'map_style.dart';
 
@@ -70,7 +72,8 @@ class Suggestion {
   final String subtitle;
   final String room;
   final bool isTeacher;
-  Suggestion(this.label, this.subtitle, this.room, {this.isTeacher = false});
+  final int? floor;
+  Suggestion(this.label, this.subtitle, this.room, {this.isTeacher = false, this.floor});
 }
 
 // ───────────────────────── Загрузка SVG ─────────────────────────
@@ -325,7 +328,18 @@ class _IndoorMapScreenState extends State<IndoorMapScreen> {
   final Map<int, NavGraph?> _graphs = {};
   List<Lesson> _lessons = [];
 
-  int _floor = 4;
+  late int _floor;
+  late int _requestedFloor;
+  late final Future<MapRoomCatalog> _catalogFuture;
+  MapRoomCatalog? _catalog;
+  final Map<String, RoomInfo> _roomInfo = {};
+  final _searchController = TextEditingController();
+  final _searchFocus = FocusNode();
+  final _floorScroll = ScrollController();
+  int _searchGeneration = 0;
+  int _selectionGeneration = 0;
+  int _routeGeneration = 0;
+  String? _routeOrigin;
   FloorPlan? _plan;
   RoomShape? _selected;
   RoomInfo? _info;
@@ -344,13 +358,21 @@ class _IndoorMapScreenState extends State<IndoorMapScreen> {
   void initState() {
     super.initState();
     _floor = widget.floors.first;
+    _requestedFloor = _floor;
+    _catalogFuture = MapRoomCatalog.load(widget.buildingId, widget.floors);
+    _catalogFuture.then((catalog) {
+      if (mounted) setState(() => _catalog = catalog);
+    });
     _init();
   }
 
   Future<void> _init() async {
     _loadLessons();
-    await _setFloor(_floor);
-    if (mounted && widget.initialRoom != null) {
+    final searchGeneration = _searchGeneration;
+    final floorGeneration = _floorGeneration + 1;
+    await _setFloor(_floor, cancelSearch: false);
+    if (mounted && _searchGeneration == searchGeneration &&
+        _floorGeneration == floorGeneration && widget.initialRoom != null) {
       await _findRoom(widget.initialRoom!);
     }
   }
@@ -398,135 +420,255 @@ class _IndoorMapScreenState extends State<IndoorMapScreen> {
     return _graphs[f] = await NavGraph.load(_navAsset(f));
   }
 
-  Future<void> _setFloor(int f) async {
-    if (!mounted) return;
+  Future<void> _setFloor(int f, {bool cancelSearch = true}) async {
+    if (!mounted || !widget.floors.contains(f)) return;
+    if (cancelSearch) ++_searchGeneration;
+    ++_selectionGeneration;
+    ++_routeGeneration;
     final generation = ++_floorGeneration;
-    setState(() => _loading = true);
+    setState(() {
+      _requestedFloor = f;
+      _loading = true;
+      _selected = null;
+      _info = null;
+      _route = null;
+      _routeStart = null;
+      _routeOrigin = null;
+    });
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && generation == _floorGeneration) _revealFloor(f);
+    });
     final plan = await _getPlan(f);
     if (!mounted || generation != _floorGeneration) return;
     setState(() {
       _floor = f;
       _plan = plan;
       _error = plan == null ? 'План $f этажа пока не загружен' : null;
-      _selected = null;
-      _info = null;
-      _route = null;
-      _routeStart = null;
       _loading = false;
     });
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted && generation == _floorGeneration) _fitToScreen();
+      if (mounted && generation == _floorGeneration) _fitCurrent();
     });
   }
 
   void _fitToScreen() {
-    if (!mounted || _plan == null || _viewport.isEmpty) return;
-    final s = (_viewport.width / _plan!.size.width)
-        .clamp(0.0, _viewport.height / _plan!.size.height).toDouble();
+    final plan = _plan;
+    if (!mounted || plan == null || _viewport.isEmpty) return;
+    final availableWidth = (_viewport.width - 32).clamp(1.0, double.infinity);
+    final availableHeight = (_viewport.height - 32).clamp(1.0, double.infinity);
+    final s = (availableWidth / plan.size.width)
+        .clamp(0.01, (availableHeight / plan.size.height).clamp(0.01, 8.0))
+        .toDouble();
     _fitScale = s;
-    final dx = (_viewport.width - _plan!.size.width * s) / 2;
-    final dy = (_viewport.height - _plan!.size.height * s) / 2;
+    final dx = (_viewport.width - plan.size.width * s) / 2;
+    final dy = (_viewport.height - plan.size.height * s) / 2;
     _transform.value = Matrix4.identity()..translate(dx, dy)..scale(s);
   }
 
+  void _fitCurrent() {
+    _fitToScreen();
+    if (_route != null && _route!.isNotEmpty) {
+      _fitRoute();
+    } else if (_selected != null) {
+      _centerOn(_selected!.center);
+    }
+  }
+
   void _centerOn(Offset c, {double? scale}) {
+    if (_viewport.isEmpty) return;
     final s = (scale ?? (_fitScale * 3.2)).clamp(0.01, 8.0).toDouble();
-    _transform.value = Matrix4.identity()..translate(_viewport.width / 2, _viewport.height / 2)..scale(s)..translate(-c.dx, -c.dy);
+    _transform.value = Matrix4.identity()
+      ..translate(_viewport.width / 2, _viewport.height / 2)
+      ..scale(s)
+      ..translate(-c.dx, -c.dy);
   }
 
   void _fitBounds(Rect r) {
-    const pad = 80.0;
-    final s = ((_viewport.width) / (r.width + pad * 2)).clamp(0.0, (_viewport.height * 0.6) / (r.height + pad * 2)).clamp(_fitScale.clamp(0.01, 4.0), 4.0).toDouble();
+    final w = (_viewport.width - 64).clamp(1.0, double.infinity);
+    final h = (_viewport.height - 64).clamp(1.0, double.infinity);
+    final s = (w / (r.width + 32))
+        .clamp(0.01, (h / (r.height + 32)).clamp(0.01, 8.0))
+        .clamp(_fitScale.clamp(0.01, 4.0), 4.0).toDouble();
     _centerOn(r.center, scale: s);
   }
 
-  Future<void> _onTapRoom(RoomShape? r) async {
-    if (_routeStart != null && r != null && r.number != _routeStart) {
-      await _buildRoute(_routeStart!, r.number);
+  Future<void> _onTapRoom(RoomShape? room) async {
+    ++_searchGeneration;
+    _searchFocus.unfocus();
+    if (room != null && _routeStart != null) {
+      if (room.number != _routeStart) {
+        await _buildRoute(_routeStart!, room.number);
+      }
       return;
     }
-    await _select(r);
+    await _select(room);
   }
 
-  Future<void> _select(RoomShape? r) async {
+  RoomInfo _localInfo(RoomShape r) {
+    final entry = _catalog?.find(r.number, floor: _floor);
+    return RoomInfo(
+      title: entry?.displayTitle ?? 'Аудитория ${r.number}',
+      description: entry?.description ?? '',
+      department: entry?.department ?? '',
+    );
+  }
+
+  Future<void> _select(RoomShape? r, {bool keepRoute = false}) async {
     if (!mounted) return;
+    final request = ++_selectionGeneration;
+    if (!keepRoute) ++_routeGeneration;
+    final generation = _floorGeneration;
+    final key = '$_floor:${r?.number ?? ''}';
     setState(() {
       _selected = r;
-      _info = r == null ? null : RoomInfo(title: 'Аудитория ${r.number}');
-      if (r != null) _route = null;
+      _info = r == null ? null : _roomInfo[key] ?? _localInfo(r);
+      if (!keepRoute) {
+        _route = null;
+        _routeOrigin = null;
+      }
     });
     if (r == null) return;
+
+    // The bundled metadata makes selection work offline; remote data is an
+    // optional enrichment, cached for the lifetime of this building screen.
+    await _catalogFuture;
+    if (!mounted || generation != _floorGeneration ||
+        request != _selectionGeneration || _selected != r) return;
+    final local = _localInfo(r);
+    if (_roomInfo.containsKey(key)) return;
+    setState(() => _info = local);
     try {
-      final d = await FirebaseFirestore.instance.collection('buildings').doc(widget.buildingId).collection('rooms').doc(r.number).get();
-      if (!mounted || _selected != r) return;
+      final d = await FirebaseFirestore.instance.collection('buildings')
+          .doc(widget.buildingId).collection('rooms').doc(r.number).get();
+      if (!mounted || generation != _floorGeneration ||
+          request != _selectionGeneration || _selected != r) return;
       final m = d.data();
-      setState(() => _info = RoomInfo(title: m?['title'] ?? 'Аудитория ${r.number}', description: m?['description'] ?? '', department: m?['department'] ?? ''));
+      final info = RoomInfo(
+        title: (m?['title'] ?? local.title).toString(),
+        description: (m?['description'] ?? local.description).toString(),
+        department: (m?['department'] ?? local.department).toString(),
+      );
+      _roomInfo[key] = info;
+      setState(() => _info = info);
     } catch (_) {
-      if (mounted && _selected == r) setState(() => _info = RoomInfo(title: 'Аудитория ${r.number}'));
+      // Preserve bundled metadata if Firestore is unavailable.
     }
   }
 
-  Future<void> _findRoom(String raw) async {
-    final number = normRoom(raw) ?? raw.trim();
+  Future<void> _findRoom(String raw, {int? floor}) async {
+    final request = ++_searchGeneration;
+    final catalog = await _catalogFuture;
+    if (!mounted || request != _searchGeneration) return;
+    final exact = catalog.find(raw, floor: floor ?? _floor) ??
+        catalog.find(raw, floor: floor);
+    final number = exact?.number ?? normRoom(raw) ?? raw.trim();
     if (number.isEmpty) return;
-
+    final targetFloor = floor ?? exact?.floor;
     final guess = floorOfRoom(number);
-    final order = <int>{ if (guess != null && widget.floors.contains(guess)) guess, _floor, ...widget.floors };
-
+    final order = <int>{
+      if (targetFloor != null && widget.floors.contains(targetFloor)) targetFloor,
+      if (floor == null && guess != null && widget.floors.contains(guess)) guess,
+      if (floor == null) _floor,
+      if (floor == null) ...widget.floors,
+    };
     for (final f in order) {
       final plan = await _getPlan(f);
+      if (!mounted || request != _searchGeneration) return;
       final room = plan?.byNumber(number);
-      if (room != null) {
-        if (f != _floor) {
-          await _setFloor(f);
-          if (!mounted || _floor != f) return;
-          // Wait until the new floor's post-layout fit is applied.
-          await WidgetsBinding.instance.endOfFrame;
-        }
-        if (!mounted || _floor != f) return;
-        _centerOn(room.center);
-        await _select(room);
+      if (room == null) continue;
+      if (_routeStart != null && f != _floor) {
+        _toast('Пока доступны маршруты только в пределах одного этажа');
         return;
       }
+      if (f != _floor || _loading) {
+        await _setFloor(f, cancelSearch: false);
+        if (!mounted || request != _searchGeneration || _floor != f) return;
+        await WidgetsBinding.instance.endOfFrame;
+      }
+      if (!mounted || request != _searchGeneration || _floor != f) return;
+      _searchFocus.unfocus();
+      if (_routeStart != null) {
+        if (_routeStart != room.number) await _buildRoute(_routeStart!, room.number);
+        return;
+      }
+      _centerOn(room.center);
+      await _select(room);
+      return;
     }
-    if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Кабинет $number не найден')));
+    if (mounted && request == _searchGeneration) _toast('Кабинет $number не найден');
   }
 
   Future<void> _buildRoute(String from, String to) async {
     final floor = _floor;
     final generation = _floorGeneration;
+    final request = ++_routeGeneration;
     final g = await _getGraph(floor);
-    if (!mounted || generation != _floorGeneration) return;
+    if (!mounted || generation != _floorGeneration || request != _routeGeneration) return;
     final plan = _plan;
     if (g == null || plan == null) return _toast('Для этого этажа ещё нет графа маршрутов');
     final path = g.route(from, to);
     if (path == null) return _toast('Маршрут между $from и $to пока недоступен');
+    final target = plan.byNumber(to);
+    if (target == null) return;
     _applyRoute([
       if (plan.byNumber(from) != null) plan.byNumber(from)!.center,
-      ...path,
-      if (plan.byNumber(to) != null) plan.byNumber(to)!.center,
-    ]);
-    final target = plan.byNumber(to);
-    setState(() { _routeStart = null; _selected = target; });
+      ...path, target.center,
+    ], 'Кабинет $from');
+    setState(() => _routeStart = null);
+    await _select(target, keepRoute: true);
   }
 
   Future<void> _routeFromStairs() async {
     final r = _selected;
     if (r == null) return;
     final generation = _floorGeneration;
+    final request = ++_routeGeneration;
     final g = await _getGraph(_floor);
-    if (!mounted || generation != _floorGeneration || _selected != r) return;
+    if (!mounted || generation != _floorGeneration ||
+        request != _routeGeneration || _selected != r) return;
     if (g == null) return _toast('Для этого этажа ещё нет графа маршрутов');
     final path = g.routeFromNearestStairs(r.number);
     if (path == null) return _toast('Для кабинета ${r.number} маршрут пока недоступен');
-    _applyRoute([...path, r.center]);
+    _applyRoute([...path, r.center], 'Ближайшая лестница / выход');
   }
 
-  void _applyRoute(List<Offset> pts) {
-    setState(() => _route = pts);
+  void _applyRoute(List<Offset> pts, String origin) {
+    if (pts.isEmpty) return;
+    setState(() {
+      _route = pts;
+      _routeOrigin = origin;
+    });
+    _fitRoute();
+  }
+
+  void _fitRoute() {
+    final pts = _route;
+    if (pts == null || pts.isEmpty) return;
     var rect = Rect.fromPoints(pts.first, pts.first);
     for (final p in pts) { rect = rect.expandToInclude(Rect.fromPoints(p, p)); }
     _fitBounds(rect);
+  }
+
+  void _clearRoute() {
+    ++_routeGeneration;
+    setState(() {
+      _routeStart = null;
+      _routeOrigin = null;
+      _route = null;
+    });
+  }
+
+  void _startRoute(RoomShape room) {
+    ++_selectionGeneration;
+    ++_routeGeneration;
+    setState(() {
+      _routeStart = room.number;
+      _route = null;
+      _routeOrigin = null;
+      _selected = null;
+      _info = null;
+    });
+    _fitToScreen();
   }
 
   void _toast(String m) {
@@ -534,13 +676,24 @@ class _IndoorMapScreenState extends State<IndoorMapScreen> {
   }
 
   List<Suggestion> _suggest(String q) {
-    q = q.trim().toLowerCase();
+    q = mapRoomKey(q);
     if (q.isEmpty) return const [];
     final out = <Suggestion>[];
-    for (final e in _plans.entries) {
-      for (final r in e.value.rooms) {
-        if (r.number.toLowerCase().startsWith(q)) {
-          out.add(Suggestion(r.number, 'Этаж ${e.key}', r.number));
+    final catalog = _catalog;
+    final roomResults = catalog?.search(q, currentFloor: _floor, limit: 8) ?? [];
+    for (final r in roomResults) {
+      final isNumber = RegExp(r'^\d').hasMatch(r.number);
+      out.add(Suggestion(isNumber ? r.number : r.displayTitle,
+          isNumber ? '${r.floor} этаж · ${r.displayTitle}' : '${r.floor} этаж',
+          r.number, floor: r.floor));
+    }
+    // Fallback while the local catalog is loading / when metadata is absent.
+    if (out.isEmpty) {
+      for (final e in _plans.entries) {
+        for (final r in e.value.rooms) {
+          if (mapRoomKey(r.number).startsWith(q)) {
+            out.add(Suggestion(r.number, '${e.key} этаж', r.number, floor: e.key));
+          }
         }
       }
     }
@@ -548,12 +701,13 @@ class _IndoorMapScreenState extends State<IndoorMapScreen> {
     for (final l in _lessons) {
       final room = normRoom(l.room);
       if (room == null || l.teacher.isEmpty) continue;
-      if (l.teacher.toLowerCase().contains(q) && seen.add('${l.teacher}|$room')) {
-        out.add(Suggestion(l.teacher, 'ауд. $room', room, isTeacher: true));
+      if (mapRoomKey(l.teacher).contains(q) && seen.add('${l.teacher}|$room')) {
+        final entry = catalog?.find(room);
+        out.add(Suggestion(l.teacher, 'ауд. $room', room,
+            isTeacher: true, floor: entry?.floor));
       }
     }
-    out.sort((a, b) => a.isTeacher == b.isTeacher ? a.label.compareTo(b.label) : (a.isTeacher ? 1 : -1));
-    return out.take(6).toList();
+    return out.take(12).toList();
   }
 
   List<Lesson> _upcoming(String room) {
@@ -569,173 +723,282 @@ class _IndoorMapScreenState extends State<IndoorMapScreen> {
   @override
   void dispose() {
     _transform.dispose();
+    _searchController.dispose();
+    _searchFocus.dispose();
+    _floorScroll.dispose();
     super.dispose();
   }
 
   // ───────────────────────── UI ─────────────────────────
+  Color get _surface => Theme.of(context).colorScheme.surface;
+  Color get _ink => Theme.of(context).colorScheme.onSurface;
+  Color get _muted => Theme.of(context).brightness == Brightness.dark
+      ? AppTheme.darkTextMuted : AppTheme.textMuted;
+  Color get _border => Theme.of(context).brightness == Brightness.dark
+      ? AppTheme.darkDivider : AppTheme.divider;
+
   @override
   Widget build(BuildContext context) {
-    final top = MediaQuery.of(context).padding.top;
     return Scaffold(
-      backgroundColor: MapStyle.canvas,
-      body: Stack(
-        children: [
-          _buildMap(),
-          Positioned(
-            top: top + 8,
-            left: 12,
-            right: 12,
-            child: Column(
-              children: [
-                Row(children: [
-                  _roundButton(Icons.arrow_back, () {
-                    if (widget.onBack != null) {
-                      widget.onBack!();
-                      return;
+      backgroundColor: Theme.of(context).scaffoldBackgroundColor,
+      body: SafeArea(
+        child: LayoutBuilder(builder: (context, constraints) {
+          final wide = constraints.maxWidth >= 700;
+          final compact = constraints.maxHeight < 220;
+          return Column(
+            children: [
+              _buildHeader(wide: wide || (compact && constraints.maxWidth >= 540)),
+              if (!compact) _buildFloorSwitcher(),
+              if (_routeStart != null || _route != null) _buildRouteStatus(),
+              Expanded(
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
+                  child: LayoutBuilder(builder: (_, area) {
+                    final showDetails = _selected != null &&
+                        (wide ? area.maxHeight >= 100 : area.maxHeight >= 230);
+                    final map = _buildMapSurface();
+                    if (!showDetails) return map;
+                    if (wide) {
+                      return Row(crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          Expanded(child: map),
+                          const SizedBox(width: 12),
+                          SizedBox(width: 312, child: _buildSheet()),
+                        ],
+                      );
                     }
-                    Navigator.maybePop(context);
+                    return Column(
+                      children: [
+                        Expanded(child: map),
+                        const SizedBox(height: 8),
+                        SizedBox(
+                          height: (area.maxHeight * 0.46).clamp(0.0, 280.0).toDouble(),
+                          child: _buildSheet(),
+                        ),
+                      ],
+                    );
                   }),
-                  const SizedBox(width: 8),
-                  Expanded(child: _buildBuildingPill()),
-                ]),
-                const SizedBox(height: 8),
-                _buildSearch(),
-              ],
+                ),
+              ),
+            ],
+          );
+        }),
+      ),
+    );
+  }
+
+  Widget _buildHeader({required bool wide}) {
+    final building = mapBuildingById(widget.buildingId);
+    final selector = Row(children: [
+      _mapButton(Icons.arrow_back, 'Назад', () {
+        if (widget.onBack != null) {
+          widget.onBack!();
+        } else {
+          Navigator.maybePop(context);
+        }
+      }),
+      const SizedBox(width: 8),
+      Expanded(
+        child: Material(
+          color: _surface,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(AppTheme.radiusMd),
+            side: BorderSide(color: _border),
+          ),
+          clipBehavior: Clip.antiAlias,
+          child: InkWell(
+            onTap: _pickBuilding,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+              child: Row(children: [
+                const Icon(Icons.apartment_outlined, color: MapStyle.signal, size: 22),
+                const SizedBox(width: 10),
+                Expanded(child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(widget.buildingName, maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(color: _ink, fontSize: 14, fontWeight: FontWeight.w700)),
+                    if (building != null)
+                      Text(building.address, maxLines: 1, overflow: TextOverflow.ellipsis,
+                          style: TextStyle(color: _muted, fontSize: 11)),
+                  ],
+                )),
+                Icon(Icons.expand_more, color: _muted),
+              ]),
             ),
           ),
-          _buildFloorSwitcher(top + 124),
-          if (_selected == null) _buildMapButtons(),
-          if (_routeStart != null) _buildPickBanner(top + 124),
-          if (_selected != null) _buildSheet(),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildBuildingPill() {
-    final isDark = Theme.of(context).brightness == Brightness.dark;
-    final bgColor = isDark ? const Color(0xFF2C2C2C) : Colors.white;
-    final textColor = isDark ? Colors.white : MapStyle.ink;
-
-    return Material(
-      color: bgColor,
-      elevation: 3,
-      borderRadius: BorderRadius.circular(24),
-      child: InkWell(
-        borderRadius: BorderRadius.circular(24),
-        onTap: _pickBuilding,
-        child: SizedBox(
-          height: 48,
-          child: Row(children: [
-            const SizedBox(width: 14),
-            const Icon(Icons.location_on, color: MapStyle.signal, size: 22),
-            const SizedBox(width: 8),
-            Expanded(child: Text(widget.buildingName, maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 16, fontWeight: FontWeight.w700, color: textColor))),
-            Icon(Icons.keyboard_arrow_down, color: textColor),
-            const SizedBox(width: 10),
-          ]),
         ),
       ),
+    ]);
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(12, 8, 12, 8),
+      child: wide
+          ? Row(children: [
+              Expanded(child: selector),
+              const SizedBox(width: 12),
+              Expanded(child: _buildSearch()),
+            ])
+          : Column(children: [
+              selector,
+              const SizedBox(height: 8),
+              _buildSearch(),
+            ]),
     );
   }
 
-  void _pickBuilding() {
-    showModalBottomSheet<void>(
+  Future<void> _pickBuilding() async {
+    final picked = await showModalBottomSheet<MapBuilding>(
       context: context,
-      backgroundColor: Colors.white,
-      shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(24))),
+      isScrollControlled: true,
+      useSafeArea: true,
+      showDragHandle: true,
       builder: (ctx) => SafeArea(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            const SizedBox(height: 12),
-            for (final b in kMapBuildings)
-              ListTile(
-                leading: Icon(Icons.location_on, color: b.id == widget.buildingId ? MapStyle.signal : MapStyle.mute),
-                title: Text(b.name, style: TextStyle(fontWeight: b.id == widget.buildingId ? FontWeight.w800 : FontWeight.w600, color: MapStyle.ink)),
-                subtitle: Text(b.address),
-                onTap: () {
-                  Navigator.pop(ctx);
-                  if (b.id == widget.buildingId) return;
-                  if (widget.onBuildingSelected != null) {
-                    widget.onBuildingSelected!(b);
-                    return;
-                  }
-                  Navigator.push(
-                    context,
-                    MaterialPageRoute(builder: (_) => IndoorMapScreen(buildingId: b.id, buildingName: b.name, floors: b.floors)),
-                  );
-                },
+        child: ConstrainedBox(
+          constraints: BoxConstraints(maxHeight: MediaQuery.sizeOf(ctx).height * 0.72),
+          child: ListView(
+            shrinkWrap: true,
+            padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+            children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(8, 0, 8, 10),
+                child: Text('Корпуса кампуса', style: Theme.of(ctx).textTheme.titleLarge),
               ),
-            const SizedBox(height: 8),
-          ],
+              for (final b in kMapBuildings)
+                ListTile(
+                  key: ValueKey('map-building-${b.id}'),
+                  selected: b.id == widget.buildingId,
+                  leading: Icon(Icons.apartment_outlined,
+                      color: b.id == widget.buildingId ? MapStyle.signal : null),
+                  title: Text(b.name, style: const TextStyle(fontWeight: FontWeight.w600)),
+                  subtitle: Text(b.address),
+                  trailing: b.id == widget.buildingId
+                      ? const Icon(Icons.check_circle, color: MapStyle.signal)
+                      : const Icon(Icons.chevron_right),
+                  onTap: () => Navigator.pop(ctx, b),
+                ),
+            ],
+          ),
         ),
       ),
     );
+    if (!mounted || picked == null || picked.id == widget.buildingId) return;
+    if (widget.onBuildingSelected != null) {
+      widget.onBuildingSelected!(picked);
+      return;
+    }
+    Navigator.pushReplacement(context, MaterialPageRoute(
+      builder: (_) => IndoorMapScreen(buildingId: picked.id,
+          buildingName: picked.name, floors: picked.floors),
+    ));
   }
 
-  void _zoom(double f) {
-    final c = Offset(_viewport.width / 2, _viewport.height / 2);
+  void _zoom(double factor) {
+    if (_loading || _plan == null || _viewport.isEmpty) return;
+    final center = Offset(_viewport.width / 2, _viewport.height / 2);
     final current = _transform.value.getMaxScaleOnAxis();
-    final next = (current * f).clamp(0.01, 8.0).toDouble();
-    final m = Matrix4.identity()..translate(c.dx, c.dy)..scale(next / current)..translate(-c.dx, -c.dy);
+    final next = (current * factor).clamp(0.01, 8.0).toDouble();
+    final m = Matrix4.identity()
+      ..translate(center.dx, center.dy)
+      ..scale(next / current)
+      ..translate(-center.dx, -center.dy);
     _transform.value = m * _transform.value;
   }
 
-  Widget _buildMapButtons() {
-    final isDark = Theme.of(context).brightness == Brightness.dark;
-    final bgColor = isDark ? const Color(0xFF2C2C2C) : Colors.white;
-    final iconColor = isDark ? Colors.white : MapStyle.ink;
-
-    Widget btn(IconData icon, VoidCallback onTap, {Color? color}) => Material(
-      color: bgColor, elevation: 3, shape: const CircleBorder(),
-      child: InkWell(customBorder: const CircleBorder(), onTap: onTap, child: SizedBox(width: 52, height: 52, child: Icon(icon, color: color ?? iconColor, size: 26))),
-    );
-    return Positioned(
-      right: 12, bottom: 28,
-      child: Column(mainAxisSize: MainAxisSize.min, children: [
-        btn(Icons.add, () => _zoom(1.5)),
-        const SizedBox(height: 12),
-        btn(Icons.remove, () => _zoom(1 / 1.5)),
-        const SizedBox(height: 12),
-        btn(Icons.navigation, _fitToScreen, color: MapStyle.signal),
-      ]),
+  Widget _mapButton(IconData icon, String label, VoidCallback? onTap) {
+    return Material(
+        color: _surface,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(14),
+          side: BorderSide(color: _border),
+        ),
+        clipBehavior: Clip.antiAlias,
+        child: IconButton(
+          tooltip: label,
+          onPressed: onTap,
+          icon: Icon(icon, color: onTap == null ? _muted : _ink, size: 23),
+          constraints: const BoxConstraints.tightFor(width: 48, height: 48),
+        ),
     );
   }
 
-  Widget _roundButton(IconData icon, VoidCallback onTap) {
-    final isDark = Theme.of(context).brightness == Brightness.dark;
-    final bgColor = isDark ? const Color(0xFF2C2C2C) : Colors.white;
-    final iconColor = isDark ? Colors.white : MapStyle.ink;
-    return Material(
-      color: bgColor, elevation: 2, shape: const CircleBorder(),
-      child: InkWell(customBorder: const CircleBorder(), onTap: onTap, child: SizedBox(width: 48, height: 48, child: Icon(icon, color: iconColor))),
-    );
+  Widget _buildMapSurface() {
+    return LayoutBuilder(builder: (_, area) {
+      final horizontalControls = area.maxHeight < 190;
+      final controls = [
+        _mapButton(Icons.add, 'Приблизить', () => _zoom(1.4)),
+        horizontalControls ? const SizedBox(width: 6) : const SizedBox(height: 6),
+        _mapButton(Icons.remove, 'Отдалить', () => _zoom(1 / 1.4)),
+        horizontalControls ? const SizedBox(width: 6) : const SizedBox(height: 6),
+        _mapButton(Icons.fit_screen_outlined, 'Показать весь этаж', _fitToScreen),
+      ];
+      return ClipRRect(
+      borderRadius: BorderRadius.circular(AppTheme.radiusLg),
+      child: ColoredBox(
+        color: MapStyle.canvas,
+        child: Stack(
+          fit: StackFit.expand,
+          children: [
+            _buildMap(),
+            if (!_loading && _plan != null) ...[
+              Positioned(
+                top: 10, left: 10,
+                child: IgnorePointer(
+                  child: Material(
+                    color: _surface,
+                    borderRadius: BorderRadius.circular(10),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 8),
+                      child: Text('$_floor этаж · 2D',
+                          style: TextStyle(color: _ink, fontWeight: FontWeight.w700, fontSize: 12)),
+                    ),
+                  ),
+                ),
+              ),
+              Positioned(
+                right: 10, bottom: 10,
+                child: horizontalControls
+                    ? Row(mainAxisSize: MainAxisSize.min, children: controls)
+                    : Column(mainAxisSize: MainAxisSize.min, children: controls),
+              ),
+            ],
+          ],
+        ),
+      ),
+      );
+    });
   }
 
   Widget _buildMap() {
     return LayoutBuilder(builder: (context, c) {
       final viewport = Size(c.maxWidth, c.maxHeight);
       if (_viewport != viewport) {
-        final firstLayout = _viewport.isEmpty;
         _viewport = viewport;
         // Standalone PWA / screen rotation / keyboard: let Flutter own
         // layout, then fit using the new viewport rather than an old size.
-        if (!firstLayout && _plan != null && !_loading) {
+        if (_plan != null && !_loading) {
           final generation = _floorGeneration;
           WidgetsBinding.instance.addPostFrameCallback((_) {
             if (mounted && generation == _floorGeneration &&
-                _viewport == viewport) _fitToScreen();
+                _viewport == viewport) _fitCurrent();
           });
         }
       }
       if (_loading) return const Center(child: CircularProgressIndicator());
       final plan = _plan;
-      if (plan == null) return Center(child: Text(_error ?? 'Нет плана'));
+      if (plan == null) return Center(child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Text(_error ?? 'Нет плана', style: const TextStyle(color: MapStyle.ink)),
+          TextButton(onPressed: () => _setFloor(_requestedFloor), child: const Text('Повторить')),
+        ],
+      ));
 
       // Tap details belong to the *viewport*, not to an SVG layer.
       // Apply the inverse transform once (never manually apply devicePixelRatio).
       return SizedBox.fromSize(
+        key: const ValueKey('map-viewport'),
         size: viewport,
         child: GestureDetector(
           behavior: HitTestBehavior.opaque,
@@ -758,22 +1021,26 @@ class _IndoorMapScreenState extends State<IndoorMapScreen> {
                   child: SvgPicture.string(plan.svg, width: plan.size.width,
                       height: plan.size.height, fit: BoxFit.fill),
                 ),
-                IgnorePointer(child: CustomPaint(size: plan.size,
-                    painter: _HighlightPainter(_selected?.path))),
-                if (_route != null)
-                  IgnorePointer(child: CustomPaint(size: plan.size,
-                      painter: _RoutePainter(_route!))),
                 IgnorePointer(
                   child: RepaintBoundary(
                     child: AnimatedBuilder(
                       animation: _transform,
                       builder: (_, __) {
                         final scale = _transform.value.getMaxScaleOnAxis();
-                        if (scale < _fitScale * 1.6) return const SizedBox.shrink();
-                        // Avoid relayout of all room labels for tiny scale changes.
-                        final bucket = (scale * 16).round().clamp(1, 128) / 16;
-                        return CustomPaint(size: plan.size,
-                            painter: _LabelPainter(plan.labels, bucket));
+                        // Repaint vector overlays only when the scale bucket changes.
+                        final bucket = (scale * 32).round().clamp(1, 256) / 32;
+                        final activeRoom = _selected ??
+                            (_routeStart == null ? null : plan.byNumber(_routeStart!));
+                        return Stack(children: [
+                          CustomPaint(size: plan.size,
+                              painter: _HighlightPainter(activeRoom?.path, bucket)),
+                          if (_route != null)
+                            CustomPaint(size: plan.size,
+                                painter: _RoutePainter(_route!, bucket)),
+                          if (scale >= _fitScale * 1.6)
+                            CustomPaint(size: plan.size,
+                                painter: _LabelPainter(plan.labels, bucket)),
+                        ]);
                       },
                     ),
                   ),
@@ -787,123 +1054,190 @@ class _IndoorMapScreenState extends State<IndoorMapScreen> {
   }
 
   Widget _buildSearch() {
-    final isDark = Theme.of(context).brightness == Brightness.dark;
-    final searchBg = isDark ? const Color(0xFF2C2C2C) : Colors.white;
-    final textColor = isDark ? Colors.white : MapStyle.ink;
-    final hintColor = isDark ? Colors.white70 : MapStyle.mute;
-
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Autocomplete<Suggestion>(
-          optionsBuilder: (v) => _suggest(v.text),
-          displayStringForOption: (s) => s.label,
-          onSelected: (s) => _findRoom(s.room),
-          fieldViewBuilder: (ctx, ctrl, focus, onSubmit) => Material(
-            color: searchBg,
-            elevation: 2,
-            borderRadius: BorderRadius.circular(24),
-            child: TextField(
-              controller: ctrl,
-              focusNode: focus,
-              textInputAction: TextInputAction.search,
-              style: TextStyle(fontSize: 16, color: textColor),
-              onSubmitted: (v) {
-                final s = _suggest(v);
-                _findRoom(s.isNotEmpty ? s.first.room : v);
-              },
-              decoration: InputDecoration(
-                hintText: 'Кабинет или преподаватель',
-                hintStyle: TextStyle(color: hintColor),
-                prefixIcon: Icon(Icons.search, color: hintColor),
-                border: InputBorder.none,
-                contentPadding: const EdgeInsets.symmetric(vertical: 14),
+    return LayoutBuilder(builder: (context, constraints) {
+      return RawAutocomplete<Suggestion>(
+        textEditingController: _searchController,
+        focusNode: _searchFocus,
+        optionsBuilder: (value) async {
+          if (value.text.trim().isEmpty) return const <Suggestion>[];
+          await _catalogFuture;
+          return _suggest(value.text);
+        },
+        displayStringForOption: (s) => s.label,
+        onSelected: (s) => _findRoom(s.room, floor: s.floor),
+        fieldViewBuilder: (ctx, ctrl, focus, onSubmit) => Material(
+          color: _surface,
+          shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(16), side: BorderSide(color: _border)),
+          child: TextField(
+            key: const ValueKey('map-search'),
+            controller: ctrl,
+            focusNode: focus,
+            textInputAction: TextInputAction.search,
+            style: TextStyle(fontSize: 15, color: _ink),
+            onSubmitted: (value) async {
+              final q = value.trim();
+              if (q.isEmpty) return;
+              await _catalogFuture;
+              if (!mounted || ctrl.text.trim() != q) return;
+              final options = _suggest(q);
+              if (options.isNotEmpty) {
+                await _findRoom(options.first.room, floor: options.first.floor);
+              } else {
+                await _findRoom(q);
+              }
+              if (mounted) focus.unfocus();
+            },
+            decoration: InputDecoration(
+              hintText: 'Аудитория или преподаватель',
+              hintStyle: TextStyle(color: _muted, fontSize: 13),
+              prefixIcon: Icon(Icons.search, color: _muted),
+              suffixIcon: ValueListenableBuilder<TextEditingValue>(
+                valueListenable: ctrl,
+                builder: (_, value, __) => value.text.isEmpty
+                    ? const SizedBox.shrink()
+                    : IconButton(
+                        tooltip: 'Очистить поиск',
+                        icon: Icon(Icons.close, color: _muted),
+                        onPressed: () {
+                          ++_searchGeneration;
+                          ctrl.clear();
+                        },
+                      ),
               ),
+              contentPadding: const EdgeInsets.symmetric(vertical: 12),
+              border: InputBorder.none,
+              enabledBorder: InputBorder.none,
+              focusedBorder: InputBorder.none,
+              filled: false,
             ),
           ),
-          optionsViewBuilder: (ctx, onSelected, options) => Align(
+        ),
+        optionsViewBuilder: (ctx, onSelected, options) {
+          return Align(
             alignment: Alignment.topLeft,
             child: Material(
               elevation: 4,
               borderRadius: BorderRadius.circular(16),
               clipBehavior: Clip.antiAlias,
-              color: searchBg,
-              child: ConstrainedBox(
-                constraints: BoxConstraints(maxWidth: _viewport.width - 80, maxHeight: 300),
-                child: ListView(
-                  padding: EdgeInsets.zero,
-                  shrinkWrap: true,
-                  children: [
-                    for (final s in options)
-                      ListTile(
-                        dense: true,
-                        leading: Icon(
-                          s.isTeacher ? Icons.person_outline : Icons.meeting_room_outlined,
-                          color: hintColor,
+              color: _surface,
+              child: SizedBox(
+                width: constraints.maxWidth,
+                child: ConstrainedBox(
+                  constraints: BoxConstraints(maxHeight:
+                      (MediaQuery.sizeOf(ctx).height * 0.32).clamp(100.0, 280.0).toDouble()),
+                  child: ListView(
+                    padding: EdgeInsets.zero,
+                    shrinkWrap: true,
+                    children: [
+                      for (final s in options)
+                        ListTile(
+                          leading: Icon(s.isTeacher ? Icons.person_outline
+                              : Icons.meeting_room_outlined, color: MapStyle.signal),
+                          title: Text(s.label, maxLines: 1, overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(fontWeight: FontWeight.w600)),
+                          subtitle: Text(s.subtitle, maxLines: 1, overflow: TextOverflow.ellipsis),
+                          trailing: const Icon(Icons.chevron_right),
+                          onTap: () => onSelected(s),
                         ),
-                        title: Text(
-                          s.label,
-                          style: TextStyle(fontWeight: FontWeight.w600, color: textColor),
-                        ),
-                        subtitle: Text(
-                          s.subtitle,
-                          style: TextStyle(color: hintColor),
-                        ),
-                        onTap: () => onSelected(s),
-                      ),
-                  ],
+                    ],
+                  ),
                 ),
               ),
             ),
+          );
+        },
+      );
+    });
+  }
+
+  void _revealFloor(int f) {
+    if (!_floorScroll.hasClients) return;
+    final floors = [...widget.floors]..sort();
+    final index = floors.indexOf(f);
+    if (index < 0) return;
+    final pos = _floorScroll.position;
+    final start = index * 54.0;
+    final end = start + 48;
+    final target = start < pos.pixels
+        ? start
+        : end > pos.pixels + pos.viewportDimension
+            ? end - pos.viewportDimension
+            : pos.pixels;
+    _floorScroll.jumpTo(target.clamp(pos.minScrollExtent, pos.maxScrollExtent).toDouble());
+  }
+
+  Widget _buildFloorSwitcher() {
+    final floors = [...widget.floors]..sort();
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(12, 0, 12, 10),
+      child: Row(children: [
+        Text('Этаж', style: TextStyle(color: _muted, fontWeight: FontWeight.w600, fontSize: 13)),
+        const SizedBox(width: 8),
+        Expanded(
+          child: SingleChildScrollView(
+            controller: _floorScroll,
+            scrollDirection: Axis.horizontal,
+            child: Row(children: [
+              for (final f in floors)
+                Padding(
+                  padding: const EdgeInsets.only(right: 6),
+                  child: Semantics(
+                    label: '$f этаж',
+                    selected: f == _requestedFloor,
+                    button: true,
+                    child: Material(
+                      color: f == _requestedFloor ? MapStyle.signal : _surface,
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(13),
+                        side: BorderSide(color: f == _requestedFloor ? MapStyle.signal : _border),
+                      ),
+                      clipBehavior: Clip.antiAlias,
+                      child: InkWell(
+                        key: ValueKey('map-floor-$f'),
+                        onTap: () {
+                          if (f != _requestedFloor || _error != null) {
+                            _searchFocus.unfocus();
+                            _setFloor(f);
+                          }
+                        },
+                        child: SizedBox(
+                          width: 48, height: 48,
+                          child: Center(child: Text('$f', style: TextStyle(
+                              fontSize: 16, fontWeight: FontWeight.w700,
+                              fontFeatures: MapStyle.tabular,
+                              color: f == _requestedFloor ? Colors.white : _ink))),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+            ]),
           ),
         ),
-      ],
+      ]),
     );
   }
 
-  Widget _buildFloorSwitcher(double top) {
-    if (widget.floors.length < 2) return const SizedBox.shrink();
-    final isDark = Theme.of(context).brightness == Brightness.dark;
-    final bgColor = isDark ? const Color(0xFF2C2C2C) : Colors.white;
-    final textColor = isDark ? Colors.white : MapStyle.ink;
-
-    final order = [_floor, ...widget.floors.where((f) => f != _floor)];
-    return Positioned(
-      right: 12, top: top,
+  Widget _buildRouteStatus() {
+    final selected = _selected;
+    final message = _routeStart != null
+        ? 'Из $_routeStart · выберите кабинет на этом этаже'
+        : '${_routeOrigin ?? 'Маршрут'} → ${selected?.number ?? ''}';
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
       child: Material(
-        color: bgColor, elevation: 3, borderRadius: BorderRadius.circular(18), clipBehavior: Clip.antiAlias,
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            for (final f in order)
-              InkWell(
-                onTap: () => _setFloor(f),
-                child: Container(
-                  width: 54, height: 54, alignment: Alignment.center,
-                  color: f == _floor ? MapStyle.signal : Colors.transparent,
-                  child: Text('$f', style: TextStyle(fontSize: f == _floor ? 26 : 20, fontWeight: FontWeight.w700, color: f == _floor ? Colors.white : textColor, fontFeatures: MapStyle.tabular)),
-                ),
-              ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _buildPickBanner(double top) {
-    final isDark = Theme.of(context).brightness == Brightness.dark;
-    final bgColor = isDark ? const Color(0xFF2C2C2C) : MapStyle.ink;
-    final textColor = isDark ? Colors.white : Colors.white; // В темной тоже белый
-
-    return Positioned(
-      top: top, left: 12, right: 72,
-      child: Material(
-        color: bgColor, borderRadius: BorderRadius.circular(16),
+        color: _surface,
+        shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(14), side: BorderSide(color: _border)),
         child: Padding(
-          padding: const EdgeInsets.fromLTRB(14, 4, 4, 4),
+          padding: const EdgeInsets.only(left: 12),
           child: Row(children: [
-            Expanded(child: Text('Старт: $_routeStart. Выбери кабинет, куда идти', style: TextStyle(color: textColor, fontSize: 14))),
-            IconButton(icon: Icon(Icons.close, color: textColor), onPressed: () => setState(() => _routeStart = null)),
+            const Icon(Icons.route_outlined, color: MapStyle.signal),
+            const SizedBox(width: 8),
+            Expanded(child: Text(message, maxLines: 2, overflow: TextOverflow.ellipsis,
+                style: TextStyle(color: _ink, fontWeight: FontWeight.w600, fontSize: 13))),
+            IconButton(tooltip: 'Сбросить маршрут', icon: const Icon(Icons.close), onPressed: _clearRoute),
           ]),
         ),
       ),
@@ -922,24 +1256,35 @@ class _IndoorMapScreenState extends State<IndoorMapScreen> {
     final teachers = { for (final l in _lessons.where((l) => normRoom(l.room) == r.number)) if (l.teacher.isNotEmpty) l.teacher }.toList();
     final title = _info?.title ?? 'Аудитория ${r.number}';
     final hasOwnTitle = title != 'Аудитория ${r.number}';
+    final isNumber = RegExp(r'^\d').hasMatch(r.number);
 
-    return DraggableScrollableSheet(
-      key: ValueKey(r.number),
-      initialChildSize: 0.3, minChildSize: 0.14, maxChildSize: 0.7,
-      builder: (ctx, scroll) => Container(
-        decoration: BoxDecoration(
-          color: sheetBg,
-          borderRadius: const BorderRadius.vertical(top: Radius.circular(24)),
-          boxShadow: const [BoxShadow(blurRadius: 16, color: Color(0x26000000))],
-        ),
-        child: ListView(
-          controller: scroll, padding: const EdgeInsets.fromLTRB(20, 10, 12, 28),
-          children: [
-            Center(child: Container(width: 36, height: 4, margin: const EdgeInsets.only(bottom: 12, right: 8), decoration: BoxDecoration(color: isDark ? Colors.white24 : const Color(0x1F000000), borderRadius: BorderRadius.circular(2)))),
+    return Material(
+      key: ValueKey('map-room-${r.number}'),
+      color: sheetBg,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(AppTheme.radiusLg),
+        side: BorderSide(color: _border),
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: ListView(
+        padding: const EdgeInsets.fromLTRB(16, 12, 16, 20),
+        children: [
             Row(
-              crossAxisAlignment: CrossAxisAlignment.end,
+              crossAxisAlignment: CrossAxisAlignment.center,
               children: [
-                Text(r.number, style: TextStyle(fontSize: 46, height: 1, fontWeight: FontWeight.w800, letterSpacing: -1, color: titleColor, fontFeatures: const [FontFeature.tabularFigures()])),
+                Container(
+                  constraints: const BoxConstraints(maxWidth: 116),
+                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                  decoration: BoxDecoration(
+                    color: MapStyle.signal.withValues(alpha: 0.12),
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                  child: isNumber
+                      ? Text(r.number, maxLines: 1, overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(fontSize: 24, height: 1.15, fontWeight: FontWeight.w700,
+                              color: MapStyle.signal, fontFeatures: [FontFeature.tabularFigures()]))
+                      : const Icon(Icons.place_outlined, color: MapStyle.signal, size: 26),
+                ),
                 const SizedBox(width: 14),
                 Expanded(
                   child: Padding(
@@ -947,13 +1292,13 @@ class _IndoorMapScreenState extends State<IndoorMapScreen> {
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        if (hasOwnTitle) Text(title, maxLines: 2, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600, color: subtitleColor)),
+                        Text(hasOwnTitle ? title : 'Аудитория', maxLines: 2, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600, color: subtitleColor)),
                         Text('$_floor этаж', style: TextStyle(fontSize: 14, color: hintColor)),
                       ],
                     ),
                   ),
                 ),
-                IconButton(icon: Icon(Icons.close, color: hintColor), onPressed: () => setState(() { _selected = null; _route = null; _routeStart = null; })),
+                IconButton(tooltip: 'Закрыть карточку', icon: Icon(Icons.close, color: hintColor), onPressed: () => _select(null)),
               ],
             ),
             if ((_info?.department ?? '').isNotEmpty) ...[
@@ -968,9 +1313,9 @@ class _IndoorMapScreenState extends State<IndoorMapScreen> {
             Padding(
               padding: const EdgeInsets.only(right: 8),
               child: Row(children: [
-                Expanded(child: FilledButton(style: FilledButton.styleFrom(backgroundColor: titleColor, minimumSize: const Size.fromHeight(48), shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14))), onPressed: _routeFromStairs, child: Text('Как дойти', style: TextStyle(color: isDark ? Colors.black : Colors.white)))),
+                Expanded(child: FilledButton(style: FilledButton.styleFrom(backgroundColor: MapStyle.signal, minimumSize: const Size.fromHeight(48), shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14))), onPressed: _routeFromStairs, child: const Text('Как дойти', style: TextStyle(color: Colors.white)))),
                 const SizedBox(width: 10),
-                Expanded(child: OutlinedButton(style: OutlinedButton.styleFrom(foregroundColor: titleColor, minimumSize: const Size.fromHeight(48), side: const BorderSide(color: MapStyle.lake, width: 1.5), shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14))), onPressed: () => setState(() { _routeStart = r.number; _route = null; }), child: const Text('Маршрут отсюда'))),
+                Expanded(child: OutlinedButton(style: OutlinedButton.styleFrom(foregroundColor: titleColor, minimumSize: const Size.fromHeight(48), side: const BorderSide(color: MapStyle.lake, width: 1.5), shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14))), onPressed: () => _startRoute(r), child: const Text('Отсюда'))),
               ]),
             ),
             if (teachers.isNotEmpty) ...[
@@ -982,7 +1327,7 @@ class _IndoorMapScreenState extends State<IndoorMapScreen> {
             const SizedBox(height: 22),
             Text('Ближайшие пары', style: TextStyle(fontSize: 16, fontWeight: FontWeight.w700, color: titleColor)),
             const SizedBox(height: 6),
-            if (lessons.isEmpty) Text('В расписании нет занятий в этом кабинете', style: TextStyle(fontSize: 14, color: hintColor))
+            if (lessons.isEmpty) Text('Нет доступных данных о занятиях', style: TextStyle(fontSize: 14, color: hintColor))
             else
               for (final l in lessons)
                 Padding(
@@ -1003,8 +1348,7 @@ class _IndoorMapScreenState extends State<IndoorMapScreen> {
                     ],
                   ),
                 ),
-          ],
-        ),
+        ],
       ),
     );
   }
@@ -1013,22 +1357,25 @@ class _IndoorMapScreenState extends State<IndoorMapScreen> {
 // ───────────────────────── Painters ─────────────────────────
 class _HighlightPainter extends CustomPainter {
   final Path? path;
-  _HighlightPainter(this.path);
+  final double scale;
+  _HighlightPainter(this.path, this.scale);
 
   @override
   void paint(Canvas canvas, Size size) {
     if (path == null) return;
-    canvas.drawPath(path!, Paint()..color = MapStyle.selected);
-    canvas.drawPath(path!, Paint()..color = MapStyle.signal..style = PaintingStyle.stroke..strokeWidth = 2.5);
+    canvas.drawPath(path!, Paint()..color = MapStyle.selected.withValues(alpha: 0.65));
+    canvas.drawPath(path!, Paint()..color = MapStyle.signal
+      ..style = PaintingStyle.stroke..strokeWidth = 2.0 / scale);
   }
 
   @override
-  bool shouldRepaint(_HighlightPainter old) => old.path != path;
+  bool shouldRepaint(_HighlightPainter old) => old.path != path || old.scale != scale;
 }
 
 class _RoutePainter extends CustomPainter {
   final List<Offset> pts;
-  _RoutePainter(this.pts);
+  final double scale;
+  _RoutePainter(this.pts, this.scale);
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -1036,24 +1383,26 @@ class _RoutePainter extends CustomPainter {
     final path = Path()..moveTo(pts.first.dx, pts.first.dy);
     for (final p in pts.skip(1)) { path.lineTo(p.dx, p.dy); }
     Paint line(Color c, double w) => Paint()..color = c..style = PaintingStyle.stroke..strokeWidth = w..strokeCap = StrokeCap.round..strokeJoin = StrokeJoin.round;
-    canvas.drawPath(path, line(Colors.white, 13));
-    canvas.drawPath(path, line(MapStyle.signal, 7));
-
-    canvas.drawCircle(pts.first, 20, Paint()..color = MapStyle.signal.withValues(alpha: 0.18));
-    canvas.drawCircle(pts.first, 10, Paint()..color = Colors.white);
-    canvas.drawCircle(pts.first, 7, Paint()..color = MapStyle.signal);
+    // Keep the route and endpoints legible at both overview and zoom levels.
+    canvas.drawPath(path, line(Colors.white, 8 / scale));
+    canvas.drawPath(path, line(MapStyle.signal, 4 / scale));
+    canvas.drawCircle(pts.first, 9 / scale, Paint()..color = MapStyle.signal.withValues(alpha: 0.22));
+    canvas.drawCircle(pts.first, 6 / scale, Paint()..color = Colors.white);
+    canvas.drawCircle(pts.first, 4 / scale, Paint()..color = MapStyle.signal);
 
     final tip = pts.last;
-    final head = tip + const Offset(0, -36);
-    final pin = Path()..moveTo(tip.dx, tip.dy)..lineTo(head.dx - 11, head.dy + 7)..lineTo(head.dx + 11, head.dy + 7)..close();
+    final head = tip + Offset(0, -19 / scale);
+    final pin = Path()..moveTo(tip.dx, tip.dy)
+      ..lineTo(head.dx - 6 / scale, head.dy + 4 / scale)
+      ..lineTo(head.dx + 6 / scale, head.dy + 4 / scale)..close();
     canvas.drawPath(pin, Paint()..color = MapStyle.pin);
-    canvas.drawCircle(head, 15, Paint()..color = Colors.white);
-    canvas.drawCircle(head, 13, Paint()..color = MapStyle.pin);
-    canvas.drawCircle(head, 5, Paint()..color = const Color(0xFF7A1F2B));
+    canvas.drawCircle(head, 9 / scale, Paint()..color = Colors.white);
+    canvas.drawCircle(head, 7 / scale, Paint()..color = MapStyle.pin);
+    canvas.drawCircle(head, 2.5 / scale, Paint()..color = Colors.white);
   }
 
   @override
-  bool shouldRepaint(_RoutePainter old) => old.pts != pts;
+  bool shouldRepaint(_RoutePainter old) => old.pts != pts || old.scale != scale;
 }
 
 class _LabelPainter extends CustomPainter {
