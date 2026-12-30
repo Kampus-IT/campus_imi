@@ -1,6 +1,8 @@
 // lib/screens/indoor_map_screen.dart
 import 'dart:convert';
-import 'dart:ui' show FontFeature;
+import 'dart:math' as math;
+import 'package:flutter/gestures.dart' show PointerScrollEvent;
+import 'dart:ui' show FontFeature, FrameTiming;
 
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
@@ -18,6 +20,8 @@ import '../theme/app_theme.dart';
 import 'map_data.dart';
 import 'map_paths.dart';
 import 'map_style.dart';
+
+part 'map_volume.dart';
 
 // ───────────────────────── Модели ─────────────────────────
 class RoomShape {
@@ -1038,6 +1042,15 @@ class _IndoorMapScreenState extends State<IndoorMapScreen> {
     );
   }
 
+  _ViewMode _mode = _ViewMode.flat;
+
+  void _changeMode(_ViewMode mode){
+    setState(()=>_mode=mode);
+    if(mode==_ViewMode.flat){
+      WidgetsBinding.instance.addPostFrameCallback((_){if(mounted) _fitCurrent();});
+    }
+  }
+
   Widget _buildMapSurface() {
     return LayoutBuilder(builder: (_, area) {
       final horizontalControls = area.maxHeight < 190;
@@ -1055,23 +1068,40 @@ class _IndoorMapScreenState extends State<IndoorMapScreen> {
         child: Stack(
           fit: StackFit.expand,
           children: [
-            _buildMap(),
+            if (_mode == _ViewMode.flat || _loading || _plan == null)
+              _buildMap()
+            else
+              _Volume(plan:_plan!,floor:_floor,floors:widget.floors,
+                asset:_asset,mode:_mode,route:_route,
+                active:_selected ?? (_routeStart!=null && _startFloor==_floor
+                  ? _plan!.byNumber(_routeStart!) : null),
+                select:_onTapRoom,switchFloor:_setFloor,
+                fallback:(){
+                  _changeMode(_ViewMode.flat);
+                  _toast('Объёмный план недоступен. Открыт 2D');
+                }),
             if (!_loading && _plan != null) ...[
-              Positioned(
-                top: 10, left: 10,
-                child: IgnorePointer(
-                  child: Material(
-                    color: _surface,
-                    borderRadius: BorderRadius.circular(10),
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 8),
-                      child: Text('$_floor этаж · 2D',
-                          style: TextStyle(color: _ink, fontWeight: FontWeight.w700, fontSize: 12)),
-                    ),
-                  ),
-                ),
-              ),
-              Positioned(
+              Positioned(top:8,left:8,child:Material(
+                color:_surface,borderRadius:BorderRadius.circular(14),
+                child:PopupMenuButton<_ViewMode>(
+                  key:const ValueKey('map-mode'),
+                  tooltip:'Режим карты',initialValue:_mode,onSelected:_changeMode,
+                  itemBuilder:(_)=>[
+                    for(final mode in _ViewMode.values)
+                      PopupMenuItem(value:mode,child:Text(switch(mode){
+                        _ViewMode.flat=>'2D · План',
+                        _ViewMode.axon=>'2.5D · Изометрия',
+                        _ViewMode.orbit=>'3D · Вращение',
+                      })),
+                  ],
+                  child:Padding(padding:const EdgeInsets.symmetric(horizontal:12),
+                    child:SizedBox(height:48,child:Row(mainAxisSize:MainAxisSize.min,children:[
+                      Text('$_floor этаж · ${_mode.label}',style:TextStyle(color:_ink,
+                        fontWeight:FontWeight.w700,fontSize:12)),
+                      const Icon(Icons.expand_more,size:19),
+                    ]))),
+                ))),
+              if (_mode == _ViewMode.flat) Positioned(
                 right: 10, bottom: 10,
                 child: horizontalControls
                     ? Row(mainAxisSize: MainAxisSize.min, children: controls)
